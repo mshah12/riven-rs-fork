@@ -1121,6 +1121,17 @@ type ProductionCompany {
 	originCountry: String
 }
 
+type ProviderAttempt {
+	id: Int!
+	at: String!
+	provider: String
+	kind: String!
+	detail: String
+	infoHash: String
+	profile: String
+	walkId: String
+}
+
 type ProviderEventCounter {
 	provider: String!
 	kind: String!
@@ -1251,6 +1262,8 @@ type QueryRoot {
 	providerMetrics: [ProviderMetric!]!
 	providerEventCounters: [ProviderEventCounter!]!
 	linkHealthStatus: LinkHealthStatus!
+	providerAttemptHistory(itemId: Int!, limit: Int, beforeId: Int): [ProviderAttempt!]!
+	queueHealth(limit: Int): [QueueHealthItem!]!
 	stats: LibraryStats!
 	"""
 	Get completed-item activity counts grouped by date (past year).
@@ -1278,6 +1291,21 @@ type QueryRoot {
 	Get upcoming unreleased items (calendar feed), with show title resolved in a single query.
 	"""
 	calendar(limit: Int): [CalendarEntry!]!
+}
+
+type QueueHealthItem {
+	id: Int!
+	title: String!
+	itemType: String!
+	state: String!
+	parentTitle: String
+	failedAttempts: Int!
+	candidates: Int!
+	nonBlacklisted: Int!
+	lastWalkAt: String
+	lastWalkKind: String
+	lastWalkDetail: String
+	category: String!
 }
 
 type RatingScore {
@@ -1551,10 +1579,13 @@ type SubtitleTrack {
 }
 
 type TimelineEvent {
+	id: Int
 	at: String!
 	kind: String!
 	title: String!
 	detail: String!
+	provider: String
+	walkId: String
 }
 
 type TmdbCollectionDetails {
