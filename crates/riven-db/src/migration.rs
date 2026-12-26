@@ -44,6 +44,7 @@ macro_rules! sql_migrations {
                 migrations.push(Box::new(M041SceneNumbering));
                 migrations.push(Box::new(M042BlacklistAudit));
                 migrations.push(Box::new(M043ProviderEvents));
+                migrations.push(Box::new(M044ProviderAttemptHistory));
                 migrations
             }
         }
@@ -272,3 +273,9 @@ sql_migrations![
         "035_structured_library_profile_filters.sql"
     ),
 ];
+
+sql_migration!(
+    M044ProviderAttemptHistory,
+    "m044_provider_attempt_history",
+    "044_provider_attempt_history.sql"
+);

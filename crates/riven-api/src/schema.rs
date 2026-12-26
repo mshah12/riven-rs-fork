@@ -11,6 +11,7 @@ pub(crate) mod auth;
 pub(crate) mod blacklist;
 pub(crate) mod phase3;
 pub(crate) mod phase4;
+pub(crate) mod phase5;
 pub mod discovery;
 mod helpers;
 mod metadata;

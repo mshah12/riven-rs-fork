@@ -79,3 +79,14 @@ UTF-8-only); restore them from upstream commit `8783087` if needed.
   run + detail, repaired/deferred (24h + total), per-provider
   429/quota/dead-data/verify counters (24h + total) via
   `providerEventCounters` + `linkHealthStatus` GraphQL queries.
+
+## Phase 5 (Dec 26, 2026)
+- Index worker poison fix: orphaned inflight claims (data cleared while
+  claimed) purged at startup across queues; schedule-clear also removes
+  inflight claims. Root cause of riven-index "Invalid job data format"
+  5s restart loop.
+- Per-title provider attempt history (migration 044): attempt/walk rows
+  on provider_events with info_hash/profile/walk_id, download-walk
+  instrumentation, timeline merge, providerAttemptHistory query.
+- Queue health dashboard card + queueHealth query: quota/rate-limit
+  blocked, failed, no-candidates/all-blacklisted, waiting.

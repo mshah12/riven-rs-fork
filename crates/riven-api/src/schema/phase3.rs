@@ -4,7 +4,7 @@ use riven_db::repo;
 use crate::schema::auth::{Capability, require};
 
 #[derive(SimpleObject)]
-pub struct TimelineEvent { pub at:String, pub kind:String, pub title:String, pub detail:String }
+pub struct TimelineEvent { pub id:Option<i64>, pub at:String, pub kind:String, pub title:String, pub detail:String, pub provider:Option<String>, pub walk_id:Option<String> }
 #[derive(SimpleObject)]
 pub struct DuplicateVersion {
     pub entry_id:i64, pub media_item_id:i64, pub item_title:String, pub info_hash:String,
@@ -22,7 +22,7 @@ pub struct ProviderMetric {
 #[Object] impl Phase3Query {
     async fn request_timeline(&self, item_id:i64) -> Result<Vec<TimelineEvent>> {
         Ok(repo::request_timeline(item_id).await?.into_iter().map(|e|TimelineEvent{
-            at:e.at.to_rfc3339(),kind:e.kind,title:e.title,detail:e.detail}).collect())
+            id:e.id,at:e.at.to_rfc3339(),kind:e.kind,title:e.title,detail:e.detail,provider:e.provider,walk_id:e.walk_id}).collect())
     }
     async fn duplicate_versions(&self, item_id:Option<i64>) -> Result<Vec<DuplicateVersion>> {
         Ok(repo::duplicate_versions(item_id).await?.into_iter().map(|d|DuplicateVersion{

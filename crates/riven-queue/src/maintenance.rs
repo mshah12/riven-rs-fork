@@ -278,3 +278,49 @@ mod tests {
         assert_eq!(prune_count(&[10, 20, 30, 40, 50], 35, 3), 3);
     }
 }
+
+
+/// Phase 5: drop inflight claims whose task data no longer exists.
+/// Such an orphan (data/meta cleared while claimed, e.g. by
+/// clear_scheduled_index) makes apalis fetch_next fail with
+/// "Invalid job data format" on every poll, killing that worker in a
+/// 5s restart loop and stranding every valid job behind it
+/// (riven-index, Dec 26 2026). A running task always has data, so
+/// removing data-less claims cannot disturb real work. Runs before
+/// workers start.
+pub async fn purge_orphaned_inflight_claims(
+    redis: &mut redis::aio::ConnectionManager,
+    queues: &[String],
+) {
+    let mut total = 0usize;
+    for queue in queues {
+        let config = Config::default().queue(queue);
+        let pattern = format!("{}:*", config.inflight_jobs_set());
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = match redis::cmd("SCAN")
+                .arg(cursor).arg("MATCH").arg(&pattern).arg("COUNT").arg(100)
+                .query_async(redis).await {
+                Ok(v) => v,
+                Err(e) => { tracing::error!(queue, error=%e, "purge_orphaned_inflight_claims: SCAN failed"); break; }
+            };
+            for key in &keys {
+                let ids: Vec<String> = redis::cmd("SMEMBERS").arg(key)
+                    .query_async(redis).await.unwrap_or_default();
+                for id in ids {
+                    let has_data: bool = redis::cmd("HEXISTS")
+                        .arg(config.job_data_hash()).arg(&id)
+                        .query_async(redis).await.unwrap_or(true);
+                    if !has_data {
+                        let _: Result<(),_> = redis::cmd("SREM").arg(key).arg(&id).query_async(redis).await;
+                        total += 1;
+                        tracing::warn!(queue, task_id=%id, "purged orphaned inflight claim with no task data");
+                    }
+                }
+            }
+            cursor = next;
+            if cursor == 0 { break; }
+        }
+    }
+    if total > 0 { tracing::info!(count=total, "purged orphaned inflight claims"); }
+}

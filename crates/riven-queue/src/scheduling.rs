@@ -62,6 +62,7 @@ impl JobQueue {
             return;
         }
 
+        self.clear_inflight_claims(config, &task_id.to_string()).await;
         let task_id_str = task_id.to_string();
         let meta_key = format!("{}:{}", config.job_meta_hash(), task_id_str);
         let clear_result: redis::RedisResult<()> = redis::pipe()
@@ -96,6 +97,7 @@ impl JobQueue {
         config: &Config,
         task_id: &str,
     ) {
+        self.clear_inflight_claims(config, task_id).await;
         let meta_key = format!("{}:{}", config.job_meta_hash(), task_id);
         let mut conn = self.redis.clone();
         let result: redis::RedisResult<()> = redis::pipe()
@@ -107,6 +109,29 @@ impl JobQueue {
             .await;
         if let Err(error) = result {
             tracing::error!(id, kind, %error, "failed to clear scheduled job");
+        }
+    }
+}
+
+impl JobQueue {
+    /// Remove a task id from every worker inflight set of this queue.
+    /// Clearing data/meta while a claim remains strands an id apalis
+    /// cannot decode, killing the worker on every poll (Dec 26 2026).
+    async fn clear_inflight_claims(&self, config: &Config, task_id: &str) {
+        let mut conn = self.redis.clone();
+        let pattern = format!("{}:*", config.inflight_jobs_set());
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, keys): (u64, Vec<String>) = match redis::cmd("SCAN")
+                .arg(cursor).arg("MATCH").arg(&pattern).arg("COUNT").arg(100)
+                .query_async(&mut conn).await {
+                Ok(v) => v, Err(_) => return,
+            };
+            for key in &keys {
+                let _: Result<(),_> = redis::cmd("SREM").arg(key).arg(task_id).query_async(&mut conn).await;
+            }
+            cursor = next;
+            if cursor == 0 { break; }
         }
     }
 }

@@ -190,12 +190,26 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
         return;
     }
 
+    let walk_id = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let s = SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+            (n >> 64) as u32 ^ id as u32, ((n >> 48) & 0xffff) as u16,
+            ((n >> 32) & 0xfff) as u16, ((n >> 16) & 0xfff) as u16,
+            ((n as u64) ^ s.wrapping_mul(0x9e3779b97f4a7c15)) & 0xffffffffffff)
+    };
+    repo::record_attempt_event(None, repo::KIND_WALK_STARTED,
+        Some(&format!("candidates={} manual={} background={}", all_streams.len(), job.preferred_info_hash.is_some(), job.background)),
+        Some(id), job.preferred_info_hash.as_deref(), None, Some(&walk_id)).await;
     let mut plugin_providers = build_plugin_provider_iterations(queue).await;
     // Quota budgeter (Phase 2): automatic walks defer quota-tight stores
     // (Premiumize >=92% fair-use, or any blocked store) so the reserve
     // tail stays for manual picks/playback. Manual picks bypass.
     if job.preferred_info_hash.is_none() || job.background {
         let infos = quota_snapshot(queue).await;
+        let before_providers = plugin_providers.clone();
         plugin_providers.retain(|(_, provider)| {
             let Some(store) = provider else { return true };
             let Some(info) = infos.iter().find(|i| &i.store == store) else { return true };
@@ -204,6 +218,12 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
             if !allow { tracing::info!(store, limit_used = ?info.limit_used, "download: quota budgeter deferring store for automatic walk, reserve kept for manual/playback"); }
             allow
         });
+        for (_, provider) in &before_providers {
+            if !plugin_providers.contains(&("".to_string(), provider.clone())) && !plugin_providers.iter().any(|(_,p)| p==provider) {
+                repo::record_attempt_event(provider.as_deref(), repo::KIND_ATTEMPT_QUOTA_BLOCKED,
+                    Some("quota budgeter reserve"), Some(id), None, None, Some(&walk_id)).await;
+            }
+        }
     }
     // Cache-check only the top ranked candidates per profile, not every
     // scraped stream: an episode can carry 100-200 streams, and checking
@@ -244,6 +264,7 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
 
     let outcome = if let Some(preferred_info_hash) = job.preferred_info_hash.as_ref() {
         run_preferred_stream(
+            &walk_id,
             id,
             &item,
             queue,
@@ -258,6 +279,7 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
         .await
     } else {
         run_downloads(
+            &walk_id,
             id,
             &item,
             queue,
@@ -280,6 +302,9 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
     // ceiling could add is converting "provider busy for a long time" into a
     // recorded failure.
     if matches!(outcome, DownloadWalkOutcome::Deferred) {
+        repo::record_attempt_event(None, repo::KIND_WALK_DEFERRED,
+            Some(&format!("retry_in_secs={} attempt={}", super::scrape::rate_limit_backoff(job.rate_limit_retries).as_secs(), job.rate_limit_retries+1)),
+            Some(id), None, None, Some(&walk_id)).await;
         let backoff = super::scrape::rate_limit_backoff(job.rate_limit_retries);
         tracing::warn!(
             id,
@@ -582,6 +607,7 @@ fn profile_size_bounds(limits: &BitrateLimits, item: &MediaItem) -> (Option<u64>
 }
 
 async fn run_preferred_stream(
+    walk_id: &str,
     id: i64,
     item: &MediaItem,
     queue: &JobQueue,
@@ -660,6 +686,8 @@ async fn run_preferred_stream(
         let stores = stores_for_attempt(provider, cached_files);
 
         match attempt_download(
+            walk_id,
+            provider.as_deref(),
             id,
             queue,
             stream,
@@ -706,6 +734,7 @@ async fn run_preferred_stream(
 }
 
 async fn run_downloads(
+    walk_id: &str,
     id: i64,
     item: &MediaItem,
     queue: &JobQueue,
@@ -859,6 +888,8 @@ async fn run_downloads(
                 let stores = stores_for_attempt(provider, cached_files);
 
                 match attempt_download(
+                    walk_id,
+                    provider.as_deref(),
                     id,
                     queue,
                     stream,
@@ -954,6 +985,7 @@ async fn run_downloads(
             candidates = streams.len(),
             "download: no candidate could land — a provider is quota-exhausted until refill; will retry on the regular cycle"
         );
+        repo::record_attempt_event(None, repo::KIND_WALK_QUOTA_BLOCKED, Some("provider quota exhausted; retrying after refill"), Some(id), None, None, Some(walk_id)).await;
         record_download_failure(id).await;
         queue
             .notify(RivenEvent::MediaItemDownloadError {
@@ -976,6 +1008,7 @@ async fn run_downloads(
             attempts = attempted.len(),
             "download: no candidate worked — none were available from any provider, or the available ones did not contain the right files"
         );
+        repo::record_attempt_event(None, repo::KIND_WALK_FAILED, Some(&format!("no candidate landed candidates={} attempts={}", streams.len(), attempted.len())), Some(id), None, None, Some(walk_id)).await;
         record_download_failure(id).await;
         queue
             .notify(RivenEvent::MediaItemDownloadError {

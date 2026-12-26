@@ -46,7 +46,8 @@ pub use jobs::{
 };
 pub use maintenance::{
     migrate_from_apalis_rc, prune_queue_history, purge_orphaned_worker_sets,
-    purge_stale_dedup_keys, reconcile_library_profiles,
+    purge_orphaned_inflight_claims, purge_stale_dedup_keys,
+    reconcile_library_profiles,
 };
 pub use workers::start_workers;
 

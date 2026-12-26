@@ -11,10 +11,13 @@ use crate::orm;
 
 #[derive(Debug, Clone)]
 pub struct TimelineEvent {
+    pub id: Option<i64>,
     pub at: DateTime<Utc>,
     pub kind: String,
     pub title: String,
     pub detail: String,
+    pub provider: Option<String>,
+    pub walk_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,32 +66,32 @@ pub async fn request_timeline(item_id: i64) -> Result<Vec<TimelineEvent>> {
     let mut events = Vec::new();
     let created: DateTime<Utc> = row.try_get("", "created_at")?;
     let requested: bool = row.try_get("", "is_requested")?;
-    events.push(TimelineEvent{at:created,kind:"requested".into(),
+    events.push(TimelineEvent{id:None,provider:None,walk_id:None,at:created,kind:"requested".into(),
         title:if requested{"Requested".into()}else{"Added to library".into()},
         detail:row.try_get::<String>("","title")?});
     if let Some(at)=row.try_get::<Option<DateTime<Utc>>>("","indexed_at")? {
-        events.push(TimelineEvent{at,kind:"indexed".into(),title:"Indexed".into(),detail:"Metadata matched".into()});
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at,kind:"indexed".into(),title:"Indexed".into(),detail:"Metadata matched".into()});
     }
     let candidates:i64=row.try_get("","candidates")?;
     if let Some(at)=row.try_get::<Option<DateTime<Utc>>>("","scraped_at")? {
-        events.push(TimelineEvent{at,kind:"scraped".into(),title:"Scraped".into(),
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at,kind:"scraped".into(),title:"Scraped".into(),
             detail:format!("{candidates} candidate streams recorded")});
     }
     if let Some(at)=row.try_get::<Option<DateTime<Utc>>>("","last_scrape_attempt_at")? {
         let times:i32=row.try_get("","scraped_times")?; let failed:i32=row.try_get("","failed_attempts")?;
-        events.push(TimelineEvent{at,kind:"attempt".into(),title:"Latest scrape attempt".into(),
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at,kind:"attempt".into(),title:"Latest scrape attempt".into(),
             detail:format!("{times} scrape(s), {failed} failed attempt(s), {candidates} candidates")});
     }
     for entry in super::list_blacklisted_streams(item_id).await? {
         if entry.active {
-            events.push(TimelineEvent{at:entry.created_at,kind:"blocked".into(),
+            events.push(TimelineEvent{id:None,provider:None,walk_id:None,at:entry.created_at,kind:"blocked".into(),
                 title:"Candidate blocked".into(),
                 detail:format!("{} on {} — {}", entry.reason.as_str(), entry.provider.as_deref().unwrap_or("unknown provider"),
                     entry.title.as_deref().unwrap_or("stream"))});
         }
     }
     for entry in super::get_media_entries(item_id).await? {
-        events.push(TimelineEvent{at:entry.created_at,kind:"landed".into(),title:"Landed".into(),
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at:entry.created_at,kind:"landed".into(),title:"Landed".into(),
             detail:format!("{} · {} · {:.1} GB", entry.provider.as_deref().unwrap_or("unknown provider"),
                 entry.resolution.as_deref().unwrap_or("unknown quality"), entry.file_size as f64/1e9)});
     }
@@ -103,11 +106,31 @@ pub async fn request_timeline(item_id: i64) -> Result<Vec<TimelineEvent>> {
         _ => None,
     };
     if let Some(detail)=blocked {
-        events.push(TimelineEvent{at:Utc::now(),kind:"status".into(),title:format!("Status: {state}"),detail:detail.into()});
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at:Utc::now(),kind:"status".into(),title:format!("Status: {state}"),detail:detail.into()});
     } else if state=="completed" {
-        events.push(TimelineEvent{at:Utc::now(),kind:"status".into(),title:"Status: completed".into(),detail:"In library and playable".into()});
+        events.push(TimelineEvent{id:None,provider:None,walk_id:None,at:Utc::now(),kind:"status".into(),title:"Status: completed".into(),detail:"In library and playable".into()});
     }
-    events.sort_by_key(|e|e.at);
+    // Phase 5: real recorded attempts/walks (latest 200), excluding
+    // dead_data whose blacklist event above is richer.
+    for a in super::provider_attempt_history(item_id, 200, None).await.unwrap_or_default() {
+        if a.kind=="dead_data" { continue; }
+        let title = match a.kind.as_str() {
+            "attempt_succeeded"=>"Provider attempt succeeded",
+            "attempt_failed"=>"Provider attempt failed",
+            "attempt_deferred"=>"Provider attempt deferred",
+            "attempt_quota_blocked"=>"Provider quota blocked",
+            "walk_started"=>"Download walk started",
+            "walk_failed"=>"Download walk failed",
+            "walk_deferred"=>"Download walk deferred",
+            "walk_quota_blocked"=>"Download walk quota blocked",
+            "link_health_repaired"=>"Link health repaired",
+            "link_health_deferred"=>"Link health deferred",
+            _=>"Provider event",
+        }.to_string();
+        events.push(TimelineEvent{id:Some(a.id),at:a.at,kind:a.kind,title,
+            detail:a.detail.unwrap_or_default(),provider:a.provider,walk_id:a.walk_id});
+    }
+    events.sort_by_key(|e|(e.at,e.id.unwrap_or(0)));
     Ok(events)
 }
 

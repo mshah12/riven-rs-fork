@@ -66,6 +66,24 @@ fn judges_the_release(saw_rate_limited: bool, saw_undecidable: bool) -> Judgemen
 }
 
 pub async fn attempt_download(
+    walk_id: &str, provider: Option<&str>, id: i64, queue: &JobQueue, stream: &Stream,
+    stores: Vec<CachedStoreEntry>, profile: Option<&str>, start_time: Instant,
+    hierarchy: Option<&DownloadHierarchyContext>, bitrate: Option<riven_core::downloader::BitrateLimits>,
+) -> DownloadAttemptOutcome {
+    let detail = stream_raw_title(stream).to_owned();
+    let hash = stream.info_hash.clone();
+    let outcome = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate).await;
+    let kind = match outcome {
+        DownloadAttemptOutcome::Succeeded|DownloadAttemptOutcome::Progressed|DownloadAttemptOutcome::TerminalHandled => repo::KIND_ATTEMPT_SUCCEEDED,
+        DownloadAttemptOutcome::Failed => repo::KIND_ATTEMPT_FAILED,
+        DownloadAttemptOutcome::Deferred => repo::KIND_ATTEMPT_DEFERRED,
+        DownloadAttemptOutcome::ProviderUnavailable => repo::KIND_ATTEMPT_QUOTA_BLOCKED,
+    };
+    repo::record_attempt_event(provider, kind, Some(&detail), Some(id), Some(&hash), profile, Some(walk_id)).await;
+    outcome
+}
+
+async fn attempt_download_inner(
     id: i64,
     queue: &JobQueue,
     stream: &Stream,

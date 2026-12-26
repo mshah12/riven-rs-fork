@@ -2,7 +2,7 @@
     import { gqlClient } from "#lib/graphql-client.js";
     import { retryItems } from "#lib/services/library-mutations.js";
     let { itemId }: { itemId: number } = $props();
-    type Event = { at: string; kind: string; title: string; detail: string };
+    type Event = { id: number | null; at: string; kind: string; title: string; detail: string; provider: string | null; walkId: string | null };
     type Dup = { entryId: number; provider: string | null; resolution: string | null; path: string; isKeeper: boolean; fileSize: number };
     let events = $state<Event[]>([]);
     let dups = $state<Dup[]>([]);
@@ -10,7 +10,7 @@
     async function load() {
         try {
             const r = await gqlClient<{ requestTimeline: Event[]; duplicateVersions: Dup[] }>(
-                `query($id:Int!){ requestTimeline(itemId:$id){at kind title detail} duplicateVersions(itemId:$id){entryId provider resolution path isKeeper fileSize} }`,
+                `query($id:Int!){ requestTimeline(itemId:$id){id at kind title detail provider walkId} duplicateVersions(itemId:$id){entryId provider resolution path isKeeper fileSize} }`,
                 { id: itemId });
             events = r.requestTimeline ?? []; dups = r.duplicateVersions ?? [];
         } catch { events = []; dups = []; }
@@ -37,9 +37,9 @@
     </div>
     {#if message}<p class="mt-2 text-sm">{message}</p>{/if}
     <ol class="mt-4 space-y-3">
-        {#each events as e (e.at + e.title + e.detail)}
+        {#each events as e (e.id ?? e.at + e.title + e.detail)}
             <li class="border-border/40 border-l-2 pl-3">
-                <div class="font-medium">{e.title} <span class="text-muted-foreground text-xs">{new Date(e.at).toLocaleString()}</span></div>
+                <div class="font-medium">{e.title}{#if e.provider} <span class="text-muted-foreground text-xs">· {e.provider}</span>{/if} <span class="text-muted-foreground text-xs">{new Date(e.at).toLocaleString()}</span></div>
                 <div class="text-muted-foreground text-sm break-words">{e.detail}</div>
             </li>
         {/each}
