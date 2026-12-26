@@ -1,0 +1,192 @@
+<script lang="ts">
+    import { Badge } from "#lib/components/ui/badge/index.js";
+    import { gqlClient } from "#lib/graphql-client.js";
+    import { relativeTime } from "#lib/helpers.js";
+    import type { UsenetTitleHealth, UsenetTitleHealthSummary } from "#lib/gql/schema.js";
+
+    let { titles, summary }: { titles: UsenetTitleHealth[]; summary: UsenetTitleHealthSummary } =
+        $props();
+
+    // "Missing data" / "Not ingested" → re-acquire: removes the broken media
+    // entry (so the item truly un-completes) and re-processes. The ingest
+    // availability probe rejects the dead release, so a complete one is picked.
+    const REGRAB_MUTATION = `
+        mutation Regrab($mediaItemId: Int!) {
+            regrabUsenetTitle(mediaItemId: $mediaItemId)
+        }
+    `;
+    // "Unverified" → re-check: re-run the availability scan now (the provider is
+    // reachable again), which resolves it to healthy or missing-data.
+    const RESCAN_MUTATION = `
+        mutation RescanUsenetHealth($infoHash: String!, $fileIndex: Int!) {
+            rescanUsenetHealth(infoHash: $infoHash, fileIndex: $fileIndex)
+        }
+    `;
+
+    // Per-row action state, keyed by "infoHash:fileIndex".
+    let action = $state<Record<string, "working" | "done" | "error">>({});
+    const rowKey = (t: UsenetTitleHealth) => `${t.infoHash}:${t.fileIndex}`;
+
+    // Items needing a re-grab (re-scrape): confirmed-broken or never-ingested.
+    const needsRegrab = (status: string) =>
+        status === "unhealthy" || status === "not_media" || status === "not_ingested";
+
+    // Surface the actionable rows (anything not confirmed healthy), worst-first
+    // (the backend already orders them).
+    const problems = $derived(titles.filter((t) => t.status !== "healthy"));
+
+
+    function statusBadge(status: string) {
+        if (status === "unhealthy")
+            return { label: "Missing data", variant: "destructive" as const };
+        if (status === "not_media") return { label: "Not media", variant: "destructive" as const };
+        if (status === "not_ingested")
+            return { label: "Not ingested", variant: "destructive" as const };
+        if (status === "unknown") return { label: "Unverified", variant: "secondary" as const };
+        return { label: "Healthy", variant: "default" as const };
+    }
+
+    async function regrab(t: UsenetTitleHealth) {
+        const key = rowKey(t);
+        if (t.mediaItemId == null || action[key] === "working") return;
+        action = { ...action, [key]: "working" };
+        try {
+            await gqlClient<{ regrabUsenetTitle: string }>(REGRAB_MUTATION, {
+                mediaItemId: t.mediaItemId
+            });
+            action = { ...action, [key]: "done" };
+        } catch {
+            action = { ...action, [key]: "error" };
+        }
+    }
+
+    async function recheck(t: UsenetTitleHealth) {
+        const key = rowKey(t);
+        if (action[key] === "working") return;
+        action = { ...action, [key]: "working" };
+        try {
+            await gqlClient<{ rescanUsenetHealth: string }>(RESCAN_MUTATION, {
+                infoHash: t.infoHash,
+                fileIndex: t.fileIndex
+            });
+            // The dashboard's 15s poll will refresh the row to its new status.
+            action = { ...action, [key]: "done" };
+        } catch {
+            action = { ...action, [key]: "error" };
+        }
+    }
+</script>
+
+<section class="border-border/60 border-b py-8">
+    <div class="mb-5 flex items-center gap-3">
+        <h2 class="text-base font-semibold">Usenet Health</h2>
+        {#if summary.total > 0}
+            <span class="text-[11px] text-neutral-500">
+                {summary.healthy} healthy
+                {#if summary.unhealthy > 0}
+                    · <span class="text-red-400">{summary.unhealthy} missing data</span>
+                {/if}
+                {#if summary.notMedia > 0}
+                    · <span class="text-red-400">{summary.notMedia} not media</span>
+                {/if}
+                {#if summary.notIngested > 0}
+                    · <span class="text-red-400">{summary.notIngested} not ingested</span>
+                {/if}
+                {#if summary.unknown > 0}
+                    · {summary.unknown} unverified
+                {/if}
+            </span>
+        {/if}
+    </div>
+
+    {#if summary.total === 0}
+        <p class="text-sm text-neutral-400">No usenet titles checked yet.</p>
+    {:else if problems.length === 0}
+        <p class="text-sm text-neutral-400">
+            All {summary.healthy} checked usenet {summary.healthy === 1 ? "title is" : "titles are"} healthy.
+        </p>
+    {:else}
+        <div class="flex flex-col">
+            {#each problems as t (`${t.infoHash}:${t.fileIndex}`)}
+                {const badge = $derived(statusBadge(t.status))}
+                {const state = $derived(action[`${t.infoHash}:${t.fileIndex}`])}
+                <div class="border-border/60 flex items-center gap-3 border-b py-2.5">
+                    <div
+                        class="h-14 w-10 shrink-0 overflow-hidden rounded border border-white/8 bg-white/[0.04]">
+                        {#if t.posterPath}
+                            <img
+                                src={t.posterPath}
+                                alt={t.title ?? "poster"}
+                                class="h-full w-full object-cover"
+                                loading="lazy" />
+                        {/if}
+                    </div>
+
+                    <div class="min-w-0 flex-1">
+                        <p class="truncate text-[13px] font-semibold text-neutral-100">
+                            {t.title ?? t.infoHash}
+                        </p>
+                        {#if t.subtitle}
+                            <p class="truncate text-[11px] text-neutral-400">{t.subtitle}</p>
+                        {/if}
+                        <p class="mt-0.5 text-[11px] text-neutral-500">
+                            checked {t.checkedAt ? relativeTime(t.checkedAt * 1000) : "never"}
+                            {#if t.status === "unhealthy" && t.sampledSegments > 0}
+                                · {t.missingPct.toFixed(1)}% of {t.sampledSegments} sampled missing
+                            {:else if t.status === "not_media"}
+                                · articles present, but not a video file
+                            {:else if t.status === "not_ingested"}
+                                · no segment map — re-grab to re-ingest
+                            {:else if t.status === "unknown"}
+                                · couldn't verify ({t.errorSegments}/{t.sampledSegments} probes errored)
+                            {/if}
+                            {#if t.repairAttempts > 0}
+                                · auto-repair {t.repairAttempts}×{#if t.nextRepairAt},
+                                    next {relativeTime(Math.max(t.nextRepairAt * 1000, Date.now()))}{/if}
+                            {/if}
+                        </p>
+                    </div>
+
+                    <Badge variant={badge.variant} class="shrink-0 text-[10px]"
+                        >{badge.label}</Badge>
+
+                    {#if needsRegrab(t.status) && t.mediaItemId != null}
+                        <button
+                            type="button"
+                            class="shrink-0 rounded-md border border-white/10 px-2.5 py-1 text-[11px] font-medium text-neutral-200 transition hover:bg-white/[0.06] disabled:opacity-50"
+                            title="Reset and re-scrape for a complete release"
+                            disabled={state === "working"}
+                            onclick={() => regrab(t)}>
+                            {#if state === "working"}
+                                Re-grabbing…
+                            {:else if state === "done"}
+                                Re-scraping
+                            {:else if state === "error"}
+                                Retry
+                            {:else}
+                                Re-grab
+                            {/if}
+                        </button>
+                    {:else}
+                        <button
+                            type="button"
+                            class="shrink-0 rounded-md border border-white/10 px-2.5 py-1 text-[11px] font-medium text-neutral-200 transition hover:bg-white/[0.06] disabled:opacity-50"
+                            title="Re-run the availability check now"
+                            disabled={state === "working"}
+                            onclick={() => recheck(t)}>
+                            {#if state === "working"}
+                                Checking…
+                            {:else if state === "done"}
+                                Checked
+                            {:else if state === "error"}
+                                Retry
+                            {:else}
+                                Re-check
+                            {/if}
+                        </button>
+                    {/if}
+                </div>
+            {/each}
+        </div>
+    {/if}
+</section>
