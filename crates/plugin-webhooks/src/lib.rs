@@ -1,0 +1,209 @@
+//! Outbound webhook bus.
+//!
+//! Subscribes to every notable state transition (`EventType::NOTABLE`) and
+//! POSTs a signed JSON envelope to each configured URL. Unlike the
+//! `notifications` plugin — which renders one Discord-flavoured payload on
+//! download success — this emits the raw `RivenEvent` for the whole notable
+//! stream, so self-hosters can wire Riven into Home Assistant, ntfy, n8n, or
+//! their own automation.
+//!
+//! Delivery is at-least-once: the shared HTTP client retries transient
+//! failures per its profile, and a delivery that still fails is logged.
+//! Consumers should dedupe on the envelope `id`; there is no ordering
+//! guarantee across events (broadcast hook jobs run concurrently).
+
+use async_trait::async_trait;
+use chrono::Utc;
+use serde_json::json;
+use ulid::Ulid;
+
+use riven_core::events::{EventType, HookResponse, RivenEvent};
+use riven_core::http::profiles;
+use riven_core::plugin::{FieldType, Plugin, PluginContext, SettingField};
+use riven_core::settings::PluginSettings;
+use riven_core::stremio::hmac_sha256_hex;
+use riven_db::repo;
+
+#[derive(Default)]
+pub struct WebhooksPlugin;
+
+#[async_trait]
+impl Plugin for WebhooksPlugin {
+    fn name(&self) -> &'static str {
+        "webhooks"
+    }
+
+    fn category(&self) -> &'static str {
+        "services"
+    }
+
+    fn subscribed_events(&self) -> &[EventType] {
+        EventType::NOTABLE
+    }
+
+    async fn validate(
+        &self,
+        settings: &PluginSettings,
+        _http: &riven_core::http::HttpClient,
+    ) -> anyhow::Result<bool> {
+        Ok(!settings.get_list("urls").is_empty())
+    }
+
+    fn settings_schema(&self) -> Vec<SettingField> {
+        vec![
+            SettingField::new("urls", "Webhook URLs", FieldType::Textarea)
+                .required()
+                .with_placeholder("https://example.com/hook, https://ntfy.sh/riven")
+                .with_description("Comma-separated URLs. Each receives a POST request when an event fires."),
+            {
+                let slugs: Vec<&'static str> =
+                    EventType::NOTABLE.iter().map(|e| e.slug()).collect();
+                SettingField::new("events", "Event Filter", FieldType::StringArray)
+                    .with_options(&slugs)
+                    .with_description("Which events to send. Leave empty to send all events.")
+            },
+            SettingField::new("secret", "Signing Secret", FieldType::Password).with_description(
+                "Optional secret key. When set, each request includes a signature header so you can verify it came from Riven.",
+            ),
+            SettingField::new("enrich", "Enrich Payload", FieldType::Boolean).with_description(
+                "Include full item details (title, artwork, rating) in the payload.",
+            ),
+        ]
+    }
+
+    async fn on_event(
+        &self,
+        event: &RivenEvent,
+        ctx: &PluginContext,
+    ) -> anyhow::Result<HookResponse> {
+        let urls = ctx.settings.get_list("urls");
+        if urls.is_empty() {
+            return Ok(HookResponse::Empty);
+        }
+
+        let slug = event.event_type().slug();
+
+        let filter = ctx.settings.get_list("events");
+        if !should_deliver(&filter, slug) {
+            return Ok(HookResponse::Empty);
+        }
+
+        let delivery_id = Ulid::generate().to_string();
+        let media_item_id = event.media_item_id();
+        let item = if ctx.settings.get_bool("enrich") {
+            enrich(ctx, media_item_id).await
+        } else {
+            None
+        };
+
+        let envelope = json!({
+            "id": delivery_id,
+            "event": slug,
+            "timestamp": Utc::now().to_rfc3339(),
+            "media_item_id": media_item_id,
+            "data": event,
+            "item": item,
+        });
+
+        // Serialize once: the signed bytes must be byte-identical to the sent
+        // body or the consumer's HMAC check fails. Do not re-serialize.
+        let body = match serde_json::to_vec(&envelope) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::error!(error = %error, event = slug, "failed to serialize webhook envelope");
+                return Ok(HookResponse::Empty);
+            }
+        };
+
+        let signature = ctx
+            .settings
+            .get("secret")
+            .map(|secret| hmac_sha256_hex(secret.as_bytes(), &body));
+
+        for url in &urls {
+            deliver(ctx, url, &body, slug, &delivery_id, signature.as_deref()).await;
+        }
+
+        Ok(HookResponse::Empty)
+    }
+}
+
+async fn deliver(
+    ctx: &PluginContext,
+    url: &str,
+    body: &[u8],
+    slug: &str,
+    delivery_id: &str,
+    signature: Option<&str>,
+) {
+    tracing::debug!(target_url = %url, event = slug, delivery_id, "sending webhook");
+    let result = ctx
+        .http
+        .send(profiles::WEBHOOK_JSON, |client| {
+            let mut req = client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("user-agent", "Riven-Webhooks/1")
+                .header("x-riven-event", slug)
+                .header("x-riven-delivery", delivery_id)
+                .body(body.to_vec());
+            if let Some(sig) = signature {
+                req = req.header("x-riven-signature", format!("sha256={sig}"));
+            }
+            req
+        })
+        .await;
+
+    match result {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            let status = resp.status();
+            tracing::warn!(target_url = %url, event = slug, delivery_id, %status, "webhook rejected");
+        }
+        Err(error) => {
+            tracing::error!(target_url = %url, event = slug, delivery_id, error = %error, "webhook delivery failed");
+        }
+    }
+}
+
+/// An empty filter means "every notable event"; otherwise the event's slug
+/// must be listed explicitly.
+fn should_deliver(filter: &[String], slug: &str) -> bool {
+    filter.is_empty() || filter.iter().any(|f| f == slug)
+}
+
+/// Compact media-item snapshot attached when `enrich` is on. Hand-built rather
+/// than serializing the whole entity so internal/DB-only columns don't leak
+/// into the public payload.
+async fn enrich(_ctx: &PluginContext, id: Option<i64>) -> Option<serde_json::Value> {
+    let id = id?;
+    let item = match repo::get_media_item(id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(error = %error, id, "failed to load media item for webhook enrichment");
+            return None;
+        }
+    };
+    Some(json!({
+        "id": item.id,
+        "title": item.title,
+        "full_title": item.full_title,
+        "item_type": item.item_type,
+        "state": item.state,
+        "year": item.year,
+        "imdb_id": item.imdb_id,
+        "tmdb_id": item.tmdb_id,
+        "tvdb_id": item.tvdb_id,
+        "poster_path": item.poster_path,
+        "rating": item.rating,
+        "is_anime": item.is_anime,
+        "network": item.network,
+        "genres": item.genres,
+        "season_number": item.season_number,
+        "episode_number": item.episode_number,
+    }))
+}
+
+#[cfg(test)]
+mod tests;

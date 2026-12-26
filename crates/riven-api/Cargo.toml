@@ -1,0 +1,50 @@
+[package]
+name = "riven-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+webauthn-rs = { workspace = true }
+base64 = { workspace = true }
+uuid = { workspace = true }
+riven-core = { path = "../riven-core" }
+riven-db = { path = "../riven-db" }
+riven-rank = { path = "../riven-rank" }
+riven-queue = { path = "../riven-queue" }
+riven-vfs = { path = "../riven-vfs" }
+riven-usenet = { path = "../riven-usenet" }
+apalis-board-api = { workspace = true }
+plugin-dashboard = { path = "../plugin-dashboard" }
+plugin-calendar = { path = "../plugin-calendar" }
+plugin-seerr = { path = "../plugin-seerr" }
+async-graphql = { workspace = true }
+async-graphql-axum = { workspace = true }
+axum = { workspace = true }
+tower-http = { workspace = true, features = ["fs", "set-header"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+sea-orm = { workspace = true }
+futures = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+scrypt = { version = "0.12", default-features = false }
+getrandom = "0.4"
+subtle = "2"
+unicode-normalization = "0.1"
+argon2 = "0.6"
+url = "2"
+
+[dev-dependencies]
+# Drives a router through `oneshot` so the CORS invariants on the player routes
+# are asserted rather than commented. Already in the tree via axum.
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true
