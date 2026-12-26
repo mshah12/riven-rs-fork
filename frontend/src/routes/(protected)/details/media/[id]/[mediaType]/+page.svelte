@@ -330,6 +330,7 @@
             )
     );
 
+    const seasonItemIds = $derived(Object.fromEntries((liveRiven?.seasons ?? []).filter(s=>s.id!=null&&s.seasonNumber!=null).map(s=>[s.seasonNumber as number, s.id as number])));
     const selectedRivenSeason = $derived.by(() =>
         selectedSeason ? rivenSeasonsByNumber.get(Number(selectedSeason)) : undefined
     );
@@ -842,7 +843,8 @@
                                     itemId={null}
                                     externalId={data.mediaDetails?.details?.id?.toString() ?? ""}
                                     mediaType={data.mediaDetails?.type ?? "movie"}
-                                    seasons={seasonData}>
+                                    seasons={seasonData}
+                                    seasonItemIds={seasonItemIds}>
                                     <Search class="mr-1.5 h-4 w-4" />
                                     Manual Scrape
                                 </ItemManualScrape>
@@ -896,7 +898,8 @@
                                     itemId={rivenId?.toString() ?? null}
                                     externalId={data.mediaDetails?.details?.id?.toString() ?? ""}
                                     mediaType={data.mediaDetails?.type ?? "movie"}
-                                    seasons={seasonData}>
+                                    seasons={seasonData}
+                                    seasonItemIds={seasonItemIds}>
                                     <Search class="mr-1.5 h-4 w-4" />
                                     Manual Scrape
                                 </ItemManualScrape>

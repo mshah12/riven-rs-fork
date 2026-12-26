@@ -159,6 +159,9 @@ export type DebridUserInfo = {
   blockedUntil?: Maybe<Scalars['String']['output']>;
   /** When this snapshot was taken, RFC 3339, so countdowns can be aged. */
   checkedAt?: Maybe<Scalars['String']['output']>;
+  backgroundAllowed?: Maybe<Scalars['Boolean']['output']>;
+  budgetState?: Maybe<Scalars['String']['output']>;
+  estimatedRemainingGb?: Maybe<Scalars['Float']['output']>;
   /** Provider-reported cooldown end (TorBox `cooldown_until`), RFC 3339. */
   cooldownUntil?: Maybe<Scalars['String']['output']>;
   email?: Maybe<Scalars['String']['output']>;

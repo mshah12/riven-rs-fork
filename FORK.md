@@ -56,3 +56,14 @@ UTF-8-only); restore them from upstream commit `8783087` if needed.
   TorBox cooldown, RD health, blocked-until/reason; blocked stores stay visible.
 - Link-rot repair candidates 2->6 with release-group/hash diversity
   (external automation script, not in this repo).
+
+## Phase 2 (Dec 26, 2026)
+- Quota budgeter: background defers at 85% fair-use, automatic at 92%,
+  manual/playback reserve tail; dashboard budget state + estimated GB
+  remaining; external upgrade/link-rot scripts defer in reserve.
+- Season-pack-first candidate ordering at equal resolution + staggered
+  bulk fan-out admission (seasons 2/20s, episodes 4/30s).
+- Unified identity/quality gate: AI-upscale/HFR ban, English-audio,
+  episode identity at candidate level; sequel inner-file guard at persist.
+- Blacklist audit UI: pre-pick badge with season/episode target resolution,
+  Unblacklist and Force Download buttons in manual scrape.

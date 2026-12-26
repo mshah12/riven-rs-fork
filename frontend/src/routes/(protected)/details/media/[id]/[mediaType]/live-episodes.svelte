@@ -135,7 +135,8 @@
                 externalId={showExternalId}
                 mediaType="tv"
                 seasonNumber={episode.seasonNumber}
-                episodeNumber={episode.number}>
+                episodeNumber={episode.number}
+                episodeItemId={rivenEpisode?.id ?? null}>
                 <Search class="h-3.5 w-3.5" />
             </ItemManualScrape>
         {/if}

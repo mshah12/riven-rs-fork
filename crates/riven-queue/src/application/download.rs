@@ -1,6 +1,7 @@
 mod candidates;
 pub(crate) mod event_match;
 mod execute;
+pub(crate) mod gate;
 pub(crate) mod helpers;
 pub(crate) mod persist;
 
@@ -188,7 +189,21 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
         return;
     }
 
-    let plugin_providers = build_plugin_provider_iterations(queue).await;
+    let mut plugin_providers = build_plugin_provider_iterations(queue).await;
+    // Quota budgeter (Phase 2): automatic walks defer quota-tight stores
+    // (Premiumize >=92% fair-use, or any blocked store) so the reserve
+    // tail stays for manual picks/playback. Manual picks bypass.
+    if job.preferred_info_hash.is_none() {
+        let infos = quota_snapshot(queue).await;
+        plugin_providers.retain(|(_, provider)| {
+            let Some(store) = provider else { return true };
+            let Some(info) = infos.iter().find(|i| &i.store == store) else { return true };
+            let blocked = info.blocked_until.is_some() || info.cooldown_until.is_some();
+            let allow = riven_core::quota::decide(info.limit_used, blocked, riven_core::quota::JobClass::Auto) == riven_core::quota::BudgetDecision::Allow;
+            if !allow { tracing::info!(store, limit_used = ?info.limit_used, "download: quota budgeter deferring store for automatic walk, reserve kept for manual/playback"); }
+            allow
+        });
+    }
     // Cache-check only the top ranked candidates per profile, not every
     // scraped stream: an episode can carry 100-200 streams, and checking
     // all of them on every provider for hundreds of episodes at once is
@@ -488,6 +503,24 @@ async fn fetch_provider_cache(
 /// downloader candidates; for each one we ask `MediaItemDownloadProviderListRequested`
 /// for its providers, falling back to a single `None` provider when the
 /// plugin doesn't break itself out per-store.
+/// 60s-cached provider quota snapshot for the budgeter, so automatic
+/// walks do not turn into account-API traffic.
+async fn quota_snapshot(queue: &JobQueue) -> Vec<riven_core::types::DebridUserInfo> {
+    use std::sync::Mutex as StdMutex;
+    static CACHE: StdMutex<Option<(Instant, Vec<riven_core::types::DebridUserInfo>)>> = StdMutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, infos)) = &*guard {
+            if at.elapsed() < std::time::Duration::from_secs(60) { return infos.clone(); }
+        }
+    }
+    let mut infos = Vec::new();
+    for (_, result) in queue.registry.dispatch(&RivenEvent::DebridUserInfoRequested).await {
+        if let Ok(HookResponse::UserInfo(list)) = result { infos.extend(list); }
+    }
+    if let Ok(mut guard) = CACHE.lock() { *guard = Some((Instant::now(), infos.clone())); }
+    infos
+}
+
 async fn build_plugin_provider_iterations(queue: &JobQueue) -> Vec<(String, Option<String>)> {
     let plugins = queue
         .registry

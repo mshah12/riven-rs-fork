@@ -201,6 +201,9 @@
                         })}
                     {/if}
 
+                    {#if downloader.budgetState}
+                        {@render Field({ label: "Quota budget", value: `${downloader.budgetState}${typeof downloader.estimatedRemainingGb === "number" ? ` · ~${downloader.estimatedRemainingGb} GB left` : ""}${downloader.backgroundAllowed === false ? " · background deferred" : ""}` })}
+                    {/if}
                     {#if downloader.subscriptionStatus === "premium" && (downloader.premiumUntil || premiumDaysLeft !== null)}
                         <div class="grid grid-cols-2 gap-3">
                             {#if downloader.premiumUntil}

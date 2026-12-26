@@ -130,6 +130,10 @@ pub fn rank_streams_for_profile<'a>(
                 return None;
             }
 
+            if let Err(reject) = super::gate::gate(&parsed, item.season_number, item.episode_number) {
+                tracing::debug!(item_id=item.id, title=%item.title, info_hash=%stream.info_hash, raw_title=%parsed.raw_title, reject=reject.as_str(), "download: stream rejected by unified identity/quality gate");
+                return None;
+            }
             let (fetch, failed_checks) = riven_rank::rank::check_fetch(&parsed, profile);
             if !fetch {
                 tracing::debug!(
@@ -153,12 +157,16 @@ pub fn rank_streams_for_profile<'a>(
         })
         .collect();
 
+    // Season-pack-first (Phase 2): at equal resolution, a complete season
+    // pack is tried before per-episode singles so a bulk add is one
+    // provider walk, not dozens. Resolution still dominates, so quality
+    // is never downgraded for pack convenience; score breaks remaining ties.
     scored.sort_by(|(a, sa, pa), (b, sb, pb)| {
-        sb.cmp(sa).then_with(|| pb.cmp(pa)).then_with(|| {
-            let ra = profile.resolution_ranks.rank_for(stream_resolution(a));
-            let rb = profile.resolution_ranks.rank_for(stream_resolution(b));
-            rb.cmp(&ra)
-        })
+        let ra = profile.resolution_ranks.rank_for(stream_resolution(a));
+        let rb = profile.resolution_ranks.rank_for(stream_resolution(b));
+        rb.cmp(&ra)
+            .then_with(|| pb.cmp(pa))
+            .then_with(|| sb.cmp(sa))
     });
 
     scored.into_iter().map(|(s, _, _)| s).collect()

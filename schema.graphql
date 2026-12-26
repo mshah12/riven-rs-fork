@@ -216,6 +216,18 @@ type DebridUserInfo {
 	When this snapshot was taken, RFC 3339, so countdowns can be aged.
 	"""
 	checkedAt: String
+	"""
+	Quota budgeter state: open | background-deferred | reserve-only | blocked | unknown.
+	"""
+	budgetState: String
+	"""
+	Estimated fair-use GB remaining (estimate, ~100 GB per full bar).
+	"""
+	estimatedRemainingGb: Float
+	"""
+	Whether background jobs (migration/upgrade/link-rot) may spend quota now.
+	"""
+	backgroundAllowed: Boolean
 }
 
 type DiscoveredStream {

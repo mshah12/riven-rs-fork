@@ -32,6 +32,8 @@
          * search and download targets exactly this season+episode. */
         episodeNumber?: number | null;
         seasonNumber?: number | null;
+        episodeItemId?: number | null;
+        seasonItemIds?: Record<number, number>;
         children?: Snippet;
     }
 
@@ -83,9 +85,17 @@
         }
     }`;
 
-    const DOWNLOAD_DISCOVERED_STREAM_MUTATION = `mutation($itemType: MediaItemType!, $title: String!, $imdbId: String, $tmdbId: String, $tvdbId: String, $seasonNumber: Int, $episodeNumber: Int, $seasons: [Int!], $infoHash: String!, $magnet: String!, $parsedData: JSON, $rank: Int, $profileName: String) {
-        downloadDiscoveredStream(itemType: $itemType, title: $title, imdbId: $imdbId, tmdbId: $tmdbId, tvdbId: $tvdbId, seasonNumber: $seasonNumber, episodeNumber: $episodeNumber, seasons: $seasons, infoHash: $infoHash, magnet: $magnet, parsedData: $parsedData, rank: $rank, profileName: $profileName)
+    const DOWNLOAD_DISCOVERED_STREAM_MUTATION = `mutation($itemType: MediaItemType!, $title: String!, $imdbId: String, $tmdbId: String, $tvdbId: String, $seasonNumber: Int, $episodeNumber: Int, $seasons: [Int!], $infoHash: String!, $magnet: String!, $parsedData: JSON, $rank: Int, $profileName: String, $force: Boolean) {
+        downloadDiscoveredStream(itemType: $itemType, title: $title, imdbId: $imdbId, tmdbId: $tmdbId, tvdbId: $tvdbId, seasonNumber: $seasonNumber, episodeNumber: $episodeNumber, seasons: $seasons, infoHash: $infoHash, magnet: $magnet, parsedData: $parsedData, rank: $rank, profileName: $profileName, force: $force)
     }`;
+
+    const BLACKLISTED_STREAMS_QUERY = `query($itemId: Int!) {
+        blacklistedStreams(itemId: $itemId) { mediaItemId streamId infoHash reason provider permanent expiresAt active }
+    }`;
+    const UNBLACKLIST_MUTATION = `mutation($itemId: Int!, $streamId: Int!) {
+        unblacklistStream(itemId: $itemId, streamId: $streamId)
+    }`;
+    interface BlacklistEntry { mediaItemId: number; streamId: number; infoHash: string; reason: string; provider?: string|null; permanent: boolean; expiresAt?: string|null; active: boolean; }
 
     let {
         title,
@@ -97,6 +107,8 @@
         seasons = [],
         episodeNumber = null,
         seasonNumber = null,
+        episodeItemId = null,
+        seasonItemIds = {},
         children,
         ...restProps
     }: Props = $props();
@@ -113,6 +125,7 @@
     let profileName = $state("");
     let streams = $state.raw<StreamCandidate[]>([]);
     let downloadingKey = $state<string | null>(null);
+    let blacklist = $state.raw<BlacklistEntry[]>([]);
 
     const isEpisodeMode = $derived(mediaType === "tv" && episodeNumber != null);
     const hasSeasonSelector = $derived(
@@ -161,6 +174,7 @@
         loading = false;
         error = null;
         streams = [];
+        blacklist = [];
         downloadingKey = null;
         customTmdbId = "";
         customTvdbId = "";
@@ -184,6 +198,7 @@
             magnet: string;
             parsedData?: StreamCandidate["parsedData"];
             rank?: number | null;
+            force?: boolean;
         }
     ) {
         downloadingKey = key;
@@ -205,7 +220,8 @@
                     magnet: vars.magnet,
                     parsedData: vars.parsedData ?? null,
                     rank: vars.rank ?? null,
-                    profileName: clean(profileName)
+                    profileName: clean(profileName),
+                    force: vars.force ?? false
                 }
             );
 
@@ -248,6 +264,8 @@
             );
 
             streams = data.discoverStreams ?? [];
+            const targetIds = [...new Set([itemId ? Number(itemId) : NaN, episodeItemId ?? NaN, ...Object.values(seasonItemIds)].filter((n) => Number.isInteger(n) && n > 0))];
+            try { const lists = await Promise.all(targetIds.map(async (tid) => (await gqlClient<{blacklistedStreams: BlacklistEntry[]}>(BLACKLISTED_STREAMS_QUERY,{itemId:tid})).blacklistedStreams ?? [])); blacklist = lists.flat().filter(e=>e.active); } catch { blacklist=[]; }
             toast.success(streams.length ? "Streams found" : "No streams found");
         } catch (e) {
             error = e instanceof Error ? e.message : "Failed to discover streams";
@@ -257,7 +275,10 @@
         }
     }
 
-    function downloadStream(stream: StreamCandidate) {
+    function targetItemIdFor(stream: StreamCandidate): number | null { if (mediaType === "movie") return itemId ? Number(itemId) : null; if (isEpisodeMode) return episodeItemId; const pack = stream.parsedData?.seasons?.filter(n=>n>0) ?? []; if (pack.length > 1) return itemId ? Number(itemId) : null; const season = pack[0] ?? stream.seasonNumber; return season != null ? (seasonItemIds[season] ?? null) : null; }
+    function blacklistFor(stream: StreamCandidate) { const tid = targetItemIdFor(stream); return blacklist.find(e=>e.mediaItemId===tid && e.infoHash.toLowerCase()===stream.infoHash.toLowerCase()); }
+    async function unblacklist(entry: BlacklistEntry) { try { await gqlClient(UNBLACKLIST_MUTATION,{itemId:entry.mediaItemId,streamId:entry.streamId}); blacklist=blacklist.filter(e=>!(e.mediaItemId===entry.mediaItemId&&e.streamId===entry.streamId)); toast.success("Stream unblacklisted for this item"); } catch(e) { toast.error(e instanceof Error ? e.message : "Unblacklist failed"); } }
+    function downloadStream(stream: StreamCandidate, force=false) {
         // A pack that parses to multiple seasons fills every one it contains;
         // the backend links it to the show rather than a single season. Not
         // relevant in episode mode: every result there is already scoped to
@@ -273,7 +294,8 @@
             infoHash: stream.infoHash,
             magnet: stream.magnet,
             parsedData: stream.parsedData,
-            rank: stream.rank
+            rank: stream.rank,
+            force
         });
     }
 
@@ -525,6 +547,9 @@
                                                                 ? "Cached"
                                                                 : "Uncached"}
                                                         </Badge>
+                                                        {#if blacklistFor(stream)}
+                                                            <Badge class="border-transparent bg-red-500/15 text-red-300">Blacklisted: {blacklistFor(stream)?.reason}{blacklistFor(stream)?.provider ? ` on ${blacklistFor(stream)?.provider}` : ""}{blacklistFor(stream)?.permanent ? " (permanent)" : blacklistFor(stream)?.expiresAt ? ` until ${blacklistFor(stream)?.expiresAt}` : ""}</Badge>
+                                                        {/if}
                                                         <Badge
                                                             >{stream.parsedData?.resolution ??
                                                                 "Unknown"}</Badge>
@@ -565,7 +590,11 @@
                                                     {/if}
                                                 </div>
                                             </div>
-                                            <div class="mt-3 flex justify-end">
+                                            <div class="mt-3 flex justify-end gap-2">
+                                                {#if blacklistFor(stream)}
+                                                    <Button size="sm" variant="outline" onclick={() => unblacklist(blacklistFor(stream)!)}>Unblacklist</Button>
+                                                    <Button size="sm" variant="destructive" onclick={() => downloadStream(stream, true)} disabled={downloadingKey !== null}>Force Download</Button>
+                                                {/if}
                                                 <Button
                                                     size="sm"
                                                     onclick={() => downloadStream(stream)}

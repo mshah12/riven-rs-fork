@@ -77,7 +77,7 @@ export type GqlEpisodeFull = Pick<
 
 export type GqlSeasonFull = Pick<
 	SeasonFull,
-	"seasonNumber" | "state" | "isRequested"
+	"id" | "seasonNumber" | "state" | "isRequested"
 > & {
 	episodes?: GqlEpisodeFull[];
 };
@@ -98,7 +98,7 @@ export type GqlEpisodeState = Pick<
 
 export type GqlSeasonState = Pick<
 	SeasonState,
-	"id" | "seasonNumber" | "state" | "isRequested"
+	"id" | "id" | "seasonNumber" | "state" | "isRequested"
 > & {
 	episodes?: GqlEpisodeState[];
 };
@@ -140,7 +140,7 @@ const MEDIA_ITEM_FULL_FIELDS = `
         ${FILESYSTEM_ENTRY_FIELDS}
     }
     seasons {
-        seasonNumber state isRequested
+        id seasonNumber state isRequested
         episodes {
             id episodeNumber state
             filesystemEntry {

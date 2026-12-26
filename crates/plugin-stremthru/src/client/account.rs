@@ -63,6 +63,9 @@ pub async fn fetch_user_info(
         blocked_reason: None,
         health_score: None,
         checked_at: None,
+        budget_state: None,
+        estimated_remaining_gb: None,
+        background_allowed: None,
     })
 }
 

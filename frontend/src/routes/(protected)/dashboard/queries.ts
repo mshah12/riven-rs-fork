@@ -198,6 +198,9 @@ export const DEBRID_ACCOUNT_INFO_QUERY = `
             blockedReason
             healthScore
             checkedAt
+            budgetState
+            estimatedRemainingGb
+            backgroundAllowed
         }
     }
 `;

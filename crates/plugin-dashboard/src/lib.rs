@@ -148,6 +148,12 @@ impl DebridAccountInfoCache {
             }
         }
         // Stable panel order regardless of plugin dispatch order.
+        for info in &mut infos {
+            let blocked = info.blocked_until.is_some() || info.cooldown_until.is_some();
+            info.budget_state = Some(riven_core::quota::budget_state(info.limit_used, blocked).to_string());
+            info.estimated_remaining_gb = riven_core::quota::estimated_remaining_gb(info.limit_used);
+            info.background_allowed = Some(riven_core::quota::decide(info.limit_used, blocked, riven_core::quota::JobClass::Background) == riven_core::quota::BudgetDecision::Allow);
+        }
         infos.sort_by(|a, b| a.store.cmp(&b.store));
 
         state.fetched_at = Some(Instant::now());

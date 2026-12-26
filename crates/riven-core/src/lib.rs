@@ -12,6 +12,7 @@ pub mod indexer_stats;
 pub mod logging;
 pub mod nzb;
 pub mod plugin;
+pub mod quota;
 pub mod reindex;
 pub mod settings;
 pub mod stream_link;

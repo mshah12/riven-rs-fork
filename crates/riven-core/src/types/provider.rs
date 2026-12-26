@@ -45,6 +45,12 @@ pub struct DebridUserInfo {
     pub health_score: Option<i64>,
     /// When this snapshot was taken, RFC 3339, so countdowns can be aged.
     pub checked_at: Option<String>,
+    /// Quota budgeter state: open | background-deferred | reserve-only | blocked | unknown.
+    pub budget_state: Option<String>,
+    /// Estimated fair-use GB remaining (estimate, ~100 GB per full bar).
+    pub estimated_remaining_gb: Option<f64>,
+    /// Whether background jobs (migration/upgrade/link-rot) may spend quota now.
+    pub background_allowed: Option<bool>,
 }
 
 #[cfg(test)]

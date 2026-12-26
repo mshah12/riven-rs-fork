@@ -179,10 +179,21 @@ async fn handle_validate(job: &ProcessMediaItemJob, item: &MediaItem, queue: &Jo
 /// `MainOrchestrator::process_media_item` (the Show branch of the top-level
 /// dispatch), since both need the identical "which seasons still need work"
 /// gate.
+/// Admission control (Phase 2): bulk fan-out is staggered so a
+/// multi-season add cannot stampede scrapers/providers in one second
+/// (Dec 23, 2026: 387 episodes). First batch immediate, then token-bucket
+/// style batches. Season packs are tried first by candidate ordering, so
+/// episode fan-out only happens for seasons a pack could not complete.
+pub(crate) fn admission_delay(index: usize, batch: usize, step_secs: u64) -> std::time::Duration {
+    if batch == 0 { return std::time::Duration::ZERO; }
+    std::time::Duration::from_secs((index / batch) as u64 * step_secs)
+}
+
 pub(crate) async fn push_requested_seasons(show_id: i64, queue: &JobQueue) {
     let seasons = repo::get_all_requested_seasons_for_show(show_id)
         .await
         .unwrap_or_default();
+    let mut index = 0usize;
     for season in seasons {
         if matches!(
             season.state,
@@ -190,9 +201,13 @@ pub(crate) async fn push_requested_seasons(show_id: i64, queue: &JobQueue) {
         ) {
             continue;
         }
-        queue
-            .push_process_media_item(ProcessMediaItemJob::new(season.id))
-            .await;
+        let delay = admission_delay(index, 2, 20);
+        index += 1;
+        if delay.is_zero() {
+            queue.push_process_media_item(ProcessMediaItemJob::new(season.id)).await;
+        } else {
+            queue.push_process_media_item_after(ProcessMediaItemJob::new(season.id), delay).await;
+        }
     }
 }
 
@@ -205,10 +220,13 @@ pub(crate) async fn fan_out_to_children(parent: &MediaItem, queue: &JobQueue) {
             let episodes = repo::get_incomplete_episodes_for_season(parent.id)
                 .await
                 .unwrap_or_default();
-            for ep in episodes {
-                queue
-                    .push_process_media_item(ProcessMediaItemJob::new(ep.id))
-                    .await;
+            for (index, ep) in episodes.into_iter().enumerate() {
+                let delay = admission_delay(index, 4, 30);
+                if delay.is_zero() {
+                    queue.push_process_media_item(ProcessMediaItemJob::new(ep.id)).await;
+                } else {
+                    queue.push_process_media_item_after(ProcessMediaItemJob::new(ep.id), delay).await;
+                }
             }
         }
         MediaItemType::Movie | MediaItemType::Episode => {}
@@ -225,4 +243,18 @@ fn log_completion(item: &MediaItem, started_at: DateTime<Utc>) {
         took_secs = secs,
         "pipeline: item is complete and available"
     );
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::admission_delay;
+    use std::time::Duration;
+    #[test]
+    fn first_batch_immediate_then_staggered() {
+        assert_eq!(admission_delay(0,4,30), Duration::ZERO);
+        assert_eq!(admission_delay(3,4,30), Duration::ZERO);
+        assert_eq!(admission_delay(4,4,30), Duration::from_secs(30));
+        assert_eq!(admission_delay(387,4,30), Duration::from_secs(96*30));
+        assert_eq!(admission_delay(10,0,30), Duration::ZERO);
+    }
 }
