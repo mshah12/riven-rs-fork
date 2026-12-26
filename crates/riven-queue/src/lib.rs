@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod lifecycle;
 pub mod main_orchestrator;
 pub mod maintenance;
+pub mod promotion;
 pub mod worker;
 pub mod workers;
 
@@ -49,6 +50,7 @@ pub use maintenance::{
     purge_orphaned_inflight_claims, purge_stale_dedup_keys,
     reconcile_library_profiles,
 };
+pub use promotion::{ScheduledQueueHealth, run_scheduled_promoter};
 pub use workers::start_workers;
 
 /// Per-command response timeout for every Redis connection. The socket itself

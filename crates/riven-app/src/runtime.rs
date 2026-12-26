@@ -10,6 +10,7 @@ pub(crate) struct RuntimeTasks {
     monitor: JoinHandle<()>,
     scheduler: JoinHandle<()>,
     indexer_stats: JoinHandle<()>,
+    promoter: JoinHandle<()>,
 }
 
 pub(crate) fn start(
@@ -23,24 +24,34 @@ pub(crate) fn start(
         usenet_download_workers,
     ));
     let indexer_stats = spawn_indexer_stats_flusher(cancel.clone());
-    let scheduler = tokio::spawn(run_scheduler(queue, cancel));
+    let scheduler = tokio::spawn(run_scheduler(queue.clone(), cancel.clone()));
+    // Phase 6: promote due scheduled jobs independently of worker
+    // wake/concurrency state (see riven_queue::promotion).
+    let promoter = tokio::spawn(riven_queue::run_scheduled_promoter(queue, cancel));
     RuntimeTasks {
         monitor,
         scheduler,
         indexer_stats,
+        promoter,
     }
 }
 
 impl RuntimeTasks {
     pub(crate) async fn drain(self, api: JoinHandle<()>) {
         let drain = async {
-            let (api, monitor, scheduler, indexer_stats) =
-                tokio::join!(api, self.monitor, self.scheduler, self.indexer_stats);
+            let (api, monitor, scheduler, indexer_stats, promoter) = tokio::join!(
+                api,
+                self.monitor,
+                self.scheduler,
+                self.indexer_stats,
+                self.promoter
+            );
             for (name, result) in [
                 ("api", api),
                 ("worker monitor", monitor),
                 ("scheduler", scheduler),
                 ("indexer stats flusher", indexer_stats),
+                ("scheduled promoter", promoter),
             ] {
                 if let Err(error) = result {
                     tracing::error!(?error, task = name, "runtime task failed during drain");

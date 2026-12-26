@@ -28,7 +28,7 @@ use crate::schema::auth::ViewerQuery;
 use crate::schema::blacklist::BlacklistQuery;
 use crate::schema::phase3::Phase3Query;
 use crate::schema::phase4::Phase4Query;
-use crate::schema::phase5::Phase5Query;
+use crate::schema::phase5::{Phase5Query, Phase6Query};
 
 #[derive(MergedObject, Default)]
 pub struct CoreQuery(
@@ -48,4 +48,5 @@ pub struct CoreQuery(
     Phase3Query,
     Phase4Query,
     Phase5Query,
+    Phase6Query,
 );

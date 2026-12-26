@@ -1264,6 +1264,7 @@ type QueryRoot {
 	linkHealthStatus: LinkHealthStatus!
 	providerAttemptHistory(itemId: Int!, limit: Int, beforeId: Int): [ProviderAttempt!]!
 	queueHealth(limit: Int): [QueueHealthItem!]!
+	scheduledQueues: [ScheduledQueue!]!
 	stats: LibraryStats!
 	"""
 	Get completed-item activity counts grouped by date (past year).
@@ -1375,6 +1376,22 @@ type RivenNotification {
 	count: Int
 	newItems: Int
 	error: String
+}
+
+"""
+Phase 6: per-queue scheduled/due/stranded counts (apalis scheduled
+set), so promotion starvation is visible instead of silent.
+"""
+type ScheduledQueue {
+	queue: String!
+	scheduled: Int!
+	due: Int!
+	stranded: Int!
+	strandedMissing: Int!
+	strandedOld: Int!
+	active: Int!
+	nextDueInSecs: Int
+	oldestDueAgeSecs: Int
 }
 
 """

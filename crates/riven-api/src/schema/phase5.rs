@@ -33,3 +33,25 @@ pub struct QueueHealthItem {
             category:q.category}).collect())
     }
 }
+
+/// Phase 6: per-queue scheduled/due/stranded counts (apalis scheduled
+/// set), so promotion starvation is visible instead of silent.
+#[derive(SimpleObject)]
+pub struct ScheduledQueue {
+    pub queue: String, pub scheduled: i64, pub due: i64,
+    pub stranded: i64, pub stranded_missing: i64, pub stranded_old: i64,
+    pub active: i64, pub next_due_in_secs: Option<i64>,
+    pub oldest_due_age_secs: Option<i64>,
+}
+#[derive(Default)] pub struct Phase6Query;
+#[Object] impl Phase6Query {
+    async fn scheduled_queues(&self, ctx: &Context<'_>) -> Result<Vec<ScheduledQueue>> {
+        let queue = ctx.data::<std::sync::Arc<riven_queue::JobQueue>>()?;
+        Ok(queue.scheduled_queue_health().await.into_iter().map(|h| ScheduledQueue{
+            stranded: h.stranded(), queue: h.queue, scheduled: h.scheduled,
+            due: h.due, stranded_missing: h.stranded_missing,
+            stranded_old: h.stranded_old, active: h.active,
+            next_due_in_secs: h.next_due_in_secs,
+            oldest_due_age_secs: h.oldest_due_age_secs}).collect())
+    }
+}

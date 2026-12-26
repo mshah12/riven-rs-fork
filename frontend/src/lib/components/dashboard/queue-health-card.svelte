@@ -8,7 +8,9 @@
         lastWalkAt: string | null; lastWalkKind: string | null;
         lastWalkDetail: string | null; category: string;
     };
+    type Sched = { queue: string; scheduled: number; due: number; stranded: number; active: number; nextDueInSecs: number | null; oldestDueAgeSecs: number | null };
     let items = $state<Item[]>([]);
+    let sched = $state<Sched[]>([]);
     let loaded = $state(false);
     const LABELS: Record<string, string> = {
         blocked_quota: "Quota-blocked", blocked_rate_limit: "Rate-limited",
@@ -20,6 +22,9 @@
             const r = await gqlClient<{ queueHealth: Item[] }>(
                 `{ queueHealth(limit: 50) { id title itemType state parentTitle failedAttempts candidates nonBlacklisted lastWalkAt lastWalkKind lastWalkDetail category } }`);
             items = r.queueHealth ?? [];
+            const s = await gqlClient<{ scheduledQueues: Sched[] }>(
+                `{ scheduledQueues { queue scheduled due stranded active nextDueInSecs oldestDueAgeSecs } }`);
+            sched = (s.scheduledQueues ?? []).filter((q) => q.scheduled > 0 || q.due > 0 || q.stranded > 0);
         } catch { /* keep last snapshot */ }
         loaded = true;
     }
@@ -36,6 +41,13 @@
                 <span class="mr-3">{LABELS[cat]}: {count(cat)}</span>
             {/each}
         </div>
+        {#if sched.length > 0}
+            <div class="text-muted-foreground mt-1 text-sm">
+                {#each sched as q (q.queue)}
+                    <span class="mr-3">{q.queue}: scheduled {q.scheduled} · due {q.due} · stranded {q.stranded} · active {q.active}{q.oldestDueAgeSecs !== null ? ` · oldest due ${q.oldestDueAgeSecs}s` : ""}</span>
+                {/each}
+            </div>
+        {/if}
         {#if items.length === 0}
             <div class="text-muted-foreground mt-2 text-sm">No stuck or blocked titles. Attempt history starts at ship date, never backfilled.</div>
         {:else}
