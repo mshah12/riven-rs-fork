@@ -192,6 +192,12 @@ export const DEBRID_ACCOUNT_INFO_QUERY = `
             cooldownUntil
             totalDownloadedBytes
             points
+            limitUsed
+            quotaRefillAt
+            blockedUntil
+            blockedReason
+            healthScore
+            checkedAt
         }
     }
 `;

@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::{Bytes, BytesMut};
-use tokio::sync::mpsc;
 use riven_usenet::UsenetStreamer;
 use riven_usenet::streamer::UsenetOpenFile;
+use tokio::sync::mpsc;
 
 /// How an origin is physically chunked, so read-ahead fetches whole units of
 /// the origin's own instead of straddling them.
@@ -205,11 +205,7 @@ impl HttpSource {
         }
         let mut output = BytesMut::new();
         let mut sent = false;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| error.to_string())?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             output.extend_from_slice(&chunk);
             if !sent && output.len() >= prefix_len {
                 drop(prefix_tx.send(Bytes::copy_from_slice(&output[..prefix_len])));
@@ -263,7 +259,10 @@ impl ByteSource for HttpSource {
         prefix_tx: mpsc::UnboundedSender<Bytes>,
     ) -> io::Result<Bytes> {
         let url = self.url();
-        let first = match self.get_prefix(&url, start, end, prefix_len, &prefix_tx).await {
+        let first = match self
+            .get_prefix(&url, start, end, prefix_len, &prefix_tx)
+            .await
+        {
             Ok(data) => return Ok(data),
             Err(error) => error,
         };

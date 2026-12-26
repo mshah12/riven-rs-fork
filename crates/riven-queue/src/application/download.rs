@@ -209,7 +209,9 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
         }
     }
     if let Some(preferred) = &job.preferred_info_hash
-        && !check_hashes.iter().any(|h| h.eq_ignore_ascii_case(preferred))
+        && !check_hashes
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(preferred))
     {
         check_hashes.push(preferred.clone());
     }
@@ -395,14 +397,8 @@ impl CacheMemo {
             return Err(*block);
         }
         if !self.results.contains_key(&key) {
-            match fetch_provider_cache(
-                queue,
-                plugin_name,
-                provider,
-                &self.hashes,
-                attempt_unknown,
-            )
-            .await
+            match fetch_provider_cache(queue, plugin_name, provider, &self.hashes, attempt_unknown)
+                .await
             {
                 Ok(map) => {
                     self.results.insert(key.clone(), map);
@@ -573,12 +569,25 @@ async fn run_preferred_stream(
             info_hash = preferred_info_hash,
             "download: the manually chosen stream is not among this item's streams; it may have been blacklisted or re-scraped away"
         );
+        // Name the blacklist reason when that is why the pick vanished:
+        // a manual pick must never fail silently.
+        let error = match repo::get_active_blacklist_entry(id, preferred_info_hash).await {
+            Ok(Some(entry)) => format!(
+                "selected stream is blacklisted for this item: reason={}{}",
+                entry.reason.as_str(),
+                entry
+                    .expires_at
+                    .map(|t| format!(", expires {}", t.to_rfc3339()))
+                    .unwrap_or_else(|| ", permanent".to_owned())
+            ),
+            _ => "selected stream is not linked to this item".to_owned(),
+        };
         queue
             .notify(RivenEvent::MediaItemDownloadError {
                 id,
                 title: item.title.clone(),
                 item_type: item.item_type,
-                error: "selected stream is not linked to this item".into(),
+                error,
                 tmdb_id: item.tmdb_id.clone(),
                 tvdb_id: notification_tvdb_id(item, hierarchy),
             })
@@ -622,7 +631,7 @@ async fn run_preferred_stream(
         .await
         {
             DownloadAttemptOutcome::Failed | DownloadAttemptOutcome::ProviderUnavailable => {
-                continue
+                continue;
             }
             DownloadAttemptOutcome::Deferred => return DownloadWalkOutcome::Deferred,
             DownloadAttemptOutcome::TerminalHandled | DownloadAttemptOutcome::Progressed => {

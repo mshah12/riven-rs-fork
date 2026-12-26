@@ -6,6 +6,7 @@ use riven_queue::{JobQueue, RankStreamsJob};
 use std::sync::Arc;
 
 use crate::schema::auth::{Capability, require};
+use crate::schema::blacklist::manual_pick_rejection;
 use crate::schema::discovery::{
     discover_streams, ensure_download_target, ensure_show_target, resolve_pack_seasons,
 };
@@ -78,6 +79,10 @@ impl StreamsMutations {
             overwriting whichever file already occupies the item's default path."
         )]
         profile_name: Option<String>,
+        #[graphql(
+            desc = "Override an active blacklist entry for this stream             (unblacklists it first). Without this, picking a blacklisted             stream is rejected with the blacklist reason instead of             silently doing nothing."
+        )]
+        force: Option<bool>,
     ) -> Result<String> {
         require(ctx, Capability::ScrapeItems)?;
         let registry = ctx.data::<Arc<PluginRegistry>>()?;
@@ -137,6 +142,18 @@ impl StreamsMutations {
                 }
             }
         };
+
+        // A manually chosen stream that is actively blacklisted for the
+        // target would be excluded from the download walk and fail
+        // silently. Reject up front with the reason, or unblacklist when
+        // the user explicitly forces the pick.
+        if let Some(entry) = repo::get_active_blacklist_entry(target.id, &info_hash).await? {
+            if force.unwrap_or(false) {
+                repo::unblacklist_stream(target.id, entry.stream_id).await?;
+            } else {
+                return Err(async_graphql::Error::new(manual_pick_rejection(&entry)));
+            }
+        }
 
         let stream = repo::upsert_stream(&info_hash, &magnet, parsed_data, rank, None).await?;
         repo::link_stream_to_item(target.id, stream.id).await?;

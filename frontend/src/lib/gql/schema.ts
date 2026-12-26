@@ -146,10 +146,39 @@ export type ContentRating =
   | 'TV_Y7';
 
 export type DebridUserInfo = {
+  /**
+   * Why the store is blocked: `"quota"` (long refill window, downloads
+   * fall through to the next provider) or `"rate_limit"` (short pause).
+   */
+  blockedReason?: Maybe<Scalars['String']['output']>;
+  /**
+   * When riven's own fallthrough cooldown for this store lifts, RFC 3339.
+   * Set while the store is being skipped (quota exhausted or
+   * rate-limited); `None` when the store is in normal rotation.
+   */
+  blockedUntil?: Maybe<Scalars['String']['output']>;
+  /** When this snapshot was taken, RFC 3339, so countdowns can be aged. */
+  checkedAt?: Maybe<Scalars['String']['output']>;
+  /** Provider-reported cooldown end (TorBox `cooldown_until`), RFC 3339. */
   cooldownUntil?: Maybe<Scalars['String']['output']>;
   email?: Maybe<Scalars['String']['output']>;
+  /**
+   * riven's rolling health score for the store (successes minus
+   * failures, decaying over a week). Higher is healthier.
+   */
+  healthScore?: Maybe<Scalars['Int']['output']>;
+  /**
+   * Fair-use quota consumed, as a fraction in `0.0..=1.0`
+   * (Premiumize `limit_used`). `None` for stores that do not report one.
+   */
+  limitUsed?: Maybe<Scalars['Float']['output']>;
   points?: Maybe<Scalars['Int']['output']>;
   premiumUntil?: Maybe<Scalars['String']['output']>;
+  /**
+   * When the quota next refills, RFC 3339: next midnight UTC for
+   * Premiumize's daily fair-use points; the cooldown end for TorBox.
+   */
+  quotaRefillAt?: Maybe<Scalars['String']['output']>;
   store: Scalars['String']['output'];
   subscriptionStatus?: Maybe<Scalars['String']['output']>;
   totalDownloadedBytes?: Maybe<Scalars['Int']['output']>;
@@ -1050,7 +1079,14 @@ export type QueryRoot = {
   companyDetails: PersonDetails;
   /** Return all ranking profiles (built-in + custom) with their enabled status. */
   customProfiles: Scalars['JSON']['output'];
-  /** Get debrid account information for all configured stores. */
+  /**
+   * Read-only provider quota panel data: per configured debrid store,
+   * account/premium state, fair-use `limitUsed` and `quotaRefillAt`
+   * (Premiumize), provider `cooldownUntil` (TorBox), riven's fallthrough
+   * `blockedUntil`/`blockedReason`, and the store `healthScore`. A
+   * blocked store is included as a stub rather than omitted. Cached
+   * 60 s; see `DebridAccountInfoCache`. Never returns credentials.
+   */
   debridAccountInfo: Array<DebridUserInfo>;
   defaultRankProfile: Scalars['JSON']['output'];
   /**

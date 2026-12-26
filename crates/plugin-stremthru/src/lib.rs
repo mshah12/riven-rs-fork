@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crate::client::{
     AddTorrentOutcome, GeneratedLink, StoreRateLimited, StoreUnavailable, add_newz, add_torrent,
-    check_cache,
-    download_result_from_files, fetch_user_info, forget_cache_check, generate_link, scrape_torznab,
+    blocked_reason, blocked_until_at, check_cache, download_result_from_files, fetch_user_info,
+    forget_cache_check, generate_link, now_unix_secs, rfc3339_from_unix, scrape_torznab,
     store_cooldown_remaining,
 };
 use crate::newznab::{is_nzb_info_hash, nzb_url_from_handle, nzb_url_redis_key, scrape_newznab};
@@ -683,23 +683,57 @@ impl Plugin for StremthruPlugin {
         anyhow::bail!("no store could generate a stream link")
     }
 
+    /// Read-only quota/account snapshot per configured store, for the
+    /// dashboard panel. Every configured store gets an entry: a store in a
+    /// fallthrough cooldown cannot be asked about its account (the send
+    /// gate short-circuits before any network call), so it is reported as
+    /// a stub carrying `blocked_until`/`blocked_reason` from the Redis
+    /// cooldown TTL instead of being omitted — omission is exactly what
+    /// made an exhausted provider invisible. Riven's own health score and
+    /// the snapshot time are overlaid on every entry. No state is written.
     async fn on_debrid_user_info_requested(
         &self,
         ctx: &PluginContext,
     ) -> anyhow::Result<HookResponse> {
         let base_url = base_url(&ctx.settings);
         let stores = get_configured_stores(&ctx.settings);
-        let mut infos = Vec::new();
+        let score_map = get_store_scores(&ctx.redis, &stores).await;
+        let now = now_unix_secs();
+        let mut infos = Vec::with_capacity(stores.len());
         for (store, api_key) in &stores {
-            match fetch_user_info(&ctx.http, &ctx.redis, &base_url, store, api_key).await {
-                Ok(info) => infos.push(info),
+            let mut info = match fetch_user_info(&ctx.http, &ctx.redis, &base_url, store, api_key)
+                .await
+            {
+                Ok(info) => info,
                 Err(error) => {
-                    if handled_rate_limit(store, &error) || handled_unavailable(store, &error) {
-                        continue;
+                    if !handled_rate_limit(store, &error) && !handled_unavailable(store, &error) {
+                        tracing::warn!(
+                            store,
+                            error = %error,
+                            "failed to fetch debrid user info"
+                        );
                     }
-                    tracing::warn!(store, error = %error, "failed to fetch debrid user info");
+                    riven_core::types::DebridUserInfo {
+                        store: (*store).to_string(),
+                        ..Default::default()
+                    }
+                }
+            };
+            if let Some(remaining) = store_cooldown_remaining(&ctx.redis, store).await {
+                let reason = blocked_reason(remaining);
+                info.blocked_until = Some(blocked_until_at(now, remaining));
+                info.blocked_reason = Some(reason.to_string());
+                // A quota block lifts at the refill; surface that as the
+                // refill time when the provider itself did not report one
+                // (the account call was gated, so Premiumize/TorBox quota
+                // fields are empty precisely in this state).
+                if reason == "quota" && info.quota_refill_at.is_none() {
+                    info.quota_refill_at = info.blocked_until.clone();
                 }
             }
+            info.health_score = score_map.get(*store).copied();
+            info.checked_at = Some(rfc3339_from_unix(now));
+            infos.push(info);
         }
         Ok(HookResponse::UserInfo(infos))
     }
@@ -722,7 +756,13 @@ fn magnet_display_name(magnet: &str) -> Option<String> {
 /// TorBox chunks Dec 14, 2026) — never a hard preference that overrides quality or health.
 /// Scores are clamped so long success history cannot entrench a store.
 fn by_score(score_map: &HashMap<String, i64>, a: &str, b: &str) -> std::cmp::Ordering {
-    let score = |store: &str| score_map.get(store).copied().unwrap_or_default().clamp(-10, 10);
+    let score = |store: &str| {
+        score_map
+            .get(store)
+            .copied()
+            .unwrap_or_default()
+            .clamp(-10, 10)
+    };
     score(b).cmp(&score(a)).then_with(|| {
         let preferred = |store: &str| store.eq_ignore_ascii_case("realdebrid");
         preferred(b).cmp(&preferred(a))
@@ -806,7 +846,11 @@ async fn probe_download_data(
             match request.send().await {
                 Ok(mut response) => {
                     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                        tracing::warn!(store, offset, "probe read rate-limited; no verdict on data");
+                        tracing::warn!(
+                            store,
+                            offset,
+                            "probe read rate-limited; no verdict on data"
+                        );
                         return ProbeOutcome::RateLimited;
                     }
                     if response.status().is_client_error() || response.status().is_server_error() {

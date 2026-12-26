@@ -50,3 +50,39 @@ fn playback_session_sort_order_is_stable() {
         ]
     );
 }
+
+#[test]
+fn debrid_quota_cache_freshness_window() {
+    let ttl = DEBRID_ACCOUNT_INFO_CACHE_TTL;
+    assert!(!cache_is_fresh(None, ttl));
+    assert!(cache_is_fresh(Some(Instant::now()), ttl));
+    assert!(!cache_is_fresh(
+        Instant::now().checked_sub(ttl + Duration::from_secs(1)),
+        ttl
+    ));
+}
+
+#[test]
+fn debrid_quota_panel_order_is_by_store() {
+    let mut infos = [
+        DebridUserInfo {
+            store: "torbox".to_string(),
+            blocked_reason: Some("quota".to_string()),
+            ..Default::default()
+        },
+        DebridUserInfo {
+            store: "premiumize".to_string(),
+            limit_used: Some(0.5),
+            ..Default::default()
+        },
+        DebridUserInfo {
+            store: "realdebrid".to_string(),
+            ..Default::default()
+        },
+    ];
+    infos.sort_by(|a, b| a.store.cmp(&b.store));
+    assert_eq!(
+        infos.iter().map(|i| i.store.as_str()).collect::<Vec<_>>(),
+        vec!["premiumize", "realdebrid", "torbox"]
+    );
+}

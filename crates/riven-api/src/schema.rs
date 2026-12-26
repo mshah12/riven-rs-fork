@@ -8,6 +8,7 @@ use riven_core::plugin::PluginRegistry;
 use std::sync::Arc;
 
 pub(crate) mod auth;
+pub(crate) mod blacklist;
 pub mod discovery;
 mod helpers;
 mod metadata;
@@ -125,6 +126,7 @@ mod tests {
         // Finding and committing a release.
         ("discoverStreams", "ScrapeItems"),
         ("downloadDiscoveredStream", "ScrapeItems"),
+        ("unblacklistStream", "ScrapeItems"),
         ("rescanUsenetHealth", "ScrapeItems"),
         // Deletes *and* re-scrapes, so it requires both.
         ("regrabUsenetTitle", "DeleteItems+ScrapeItems"),

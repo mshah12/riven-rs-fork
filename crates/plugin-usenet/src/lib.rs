@@ -68,7 +68,7 @@ async fn blacklist_failed_download_candidate(media_item_id: i64, info_hash: &str
         "usenet download verification failed; blacklisting release"
     );
     if let Err(error) =
-        riven_db::repo::blacklist_stream_permanent_by_hash(media_item_id, info_hash).await
+        riven_db::repo::blacklist_stream_by_hash_with_reason(media_item_id, info_hash, riven_core::blacklist::BlacklistReason::DeadData, Some("usenet")).await
     {
         tracing::warn!(
             info_hash,

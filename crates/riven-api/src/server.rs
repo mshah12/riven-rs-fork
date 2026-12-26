@@ -216,7 +216,10 @@ pub async fn start_server(config: StartServerConfig) -> Result<()> {
         .nest("/auth", authn::router())
         // The board crate authenticates nothing itself, and `push_task` on
         // `/api/v1` enqueues whatever it is handed. Both halves are admin-only.
-        .nest("/api/v1", board_api.with_state(()).layer(board_guard.clone()))
+        .nest(
+            "/api/v1",
+            board_api.with_state(()).layer(board_guard.clone()),
+        )
         .nest("/board", board_ui.with_state(()).layer(board_guard))
         .fallback_service(serve_frontend)
         .layer(build_cors_layer(cors_allowed_origins));

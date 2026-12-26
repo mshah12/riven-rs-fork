@@ -57,7 +57,9 @@ where
     M: async_graphql::ObjectType + 'static,
     S: async_graphql::SubscriptionType + 'static,
 {
-    builder.data(Arc::new(PlaybackSessionsCache::default()))
+    builder
+        .data(Arc::new(PlaybackSessionsCache::default()))
+        .data(Arc::new(DebridAccountInfoCache::default()))
 }
 
 const ACTIVE_PLAYBACK_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -102,6 +104,55 @@ impl PlaybackSessionsCache {
         state.fetched_at = Some(Instant::now());
         state.sessions = sessions.clone();
         sessions
+    }
+}
+
+/// Provider quota snapshots are cached briefly: each refresh is one
+/// StremThru user lookup plus one direct account call per configured store
+/// (server-side, with the stored keys), and the dashboard polls. 60 s keeps
+/// the panel honest — `blocked_until`/`quota_refill_at` are absolute
+/// timestamps, so countdowns stay exact between refreshes, and `checked_at`
+/// says how old the snapshot is — without turning every viewer into
+/// account-API traffic against rate-limited providers.
+const DEBRID_ACCOUNT_INFO_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn cache_is_fresh(fetched_at: Option<Instant>, ttl: Duration) -> bool {
+    fetched_at.is_some_and(|fetched_at| fetched_at.elapsed() < ttl)
+}
+
+#[derive(Default)]
+pub struct DebridAccountInfoCache {
+    state: Mutex<DebridAccountInfoCacheState>,
+}
+
+#[derive(Default)]
+struct DebridAccountInfoCacheState {
+    fetched_at: Option<Instant>,
+    infos: Vec<DebridUserInfo>,
+}
+
+impl DebridAccountInfoCache {
+    pub async fn get_or_refresh(&self, registry: &PluginRegistry) -> Vec<DebridUserInfo> {
+        let mut state = self.state.lock().await;
+        if cache_is_fresh(state.fetched_at, DEBRID_ACCOUNT_INFO_CACHE_TTL) {
+            return state.infos.clone();
+        }
+
+        let results = registry
+            .dispatch(&RivenEvent::DebridUserInfoRequested)
+            .await;
+        let mut infos = Vec::new();
+        for (_, result) in results {
+            if let Ok(HookResponse::UserInfo(user_infos)) = result {
+                infos.extend(user_infos);
+            }
+        }
+        // Stable panel order regardless of plugin dispatch order.
+        infos.sort_by(|a, b| a.store.cmp(&b.store));
+
+        state.fetched_at = Some(Instant::now());
+        state.infos = infos.clone();
+        infos
     }
 }
 
@@ -150,7 +201,12 @@ impl DashboardQuery {
             .collect())
     }
 
-    /// Get debrid account information for all configured stores.
+    /// Read-only provider quota panel data: per configured debrid store,
+    /// account/premium state, fair-use `limitUsed` and `quotaRefillAt`
+    /// (Premiumize), provider `cooldownUntil` (TorBox), riven's fallthrough
+    /// `blockedUntil`/`blockedReason`, and the store `healthScore`. A
+    /// blocked store is included as a stub rather than omitted. Cached
+    /// 60 s; see `DebridAccountInfoCache`. Never returns credentials.
     async fn debrid_account_info(&self, ctx: &Context<'_>) -> GqlResult<Vec<DebridUserInfo>> {
         // The debrid account's email and subscription state belong to whoever
         // pays for the instance, not to everyone with a login. Empty rather
@@ -160,16 +216,8 @@ impl DashboardQuery {
             return Ok(Vec::new());
         }
         let registry = ctx.data::<Arc<PluginRegistry>>()?;
-        let results = registry
-            .dispatch(&RivenEvent::DebridUserInfoRequested)
-            .await;
-        let mut infos = Vec::new();
-        for (_, result) in results {
-            if let Ok(HookResponse::UserInfo(user_infos)) = result {
-                infos.extend(user_infos);
-            }
-        }
-        Ok(infos)
+        let cache = ctx.data::<Arc<DebridAccountInfoCache>>()?;
+        Ok(cache.get_or_refresh(registry).await)
     }
 
     /// Get active playback sessions from configured media-server plugins.

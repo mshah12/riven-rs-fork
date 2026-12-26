@@ -44,6 +44,18 @@ export const getServiceDisplayName = (service: string): string => {
 			return "TorBox";
 		case "alldebrid":
 			return "AllDebrid";
+		case "premiumize":
+			return "Premiumize";
+		case "debridlink":
+			return "Debrid-Link";
+		case "easydebrid":
+			return "EasyDebrid";
+		case "offcloud":
+			return "OffCloud";
+		case "pikpak":
+			return "PikPak";
+		case "debrider":
+			return "Debrider";
 		default:
 			return service;
 	}

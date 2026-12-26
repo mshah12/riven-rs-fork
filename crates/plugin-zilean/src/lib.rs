@@ -225,16 +225,16 @@ fn parse_torznab_xml(body: &str) -> ScrapeResponse {
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
                                 "url" => {
-                                    if let Ok(v) = attr
-                                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    if let Ok(v) =
+                                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                         && v.starts_with("magnet:")
                                     {
                                         item.magnet = Some(v.into_owned());
                                     }
                                 }
                                 "length" => {
-                                    if let Ok(v) = attr
-                                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                    if let Ok(v) =
+                                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                     {
                                         item.size = v.parse().ok().or(item.size);
                                     }
@@ -273,9 +273,7 @@ fn parse_torznab_xml(body: &str) -> ScrapeResponse {
                         && !item.title.is_empty()
                     {
                         let entry = match item.size {
-                            Some(size) if size > 0 => {
-                                ScrapeEntry::with_size(item.title, size)
-                            }
+                            Some(size) if size > 0 => ScrapeEntry::with_size(item.title, size),
                             _ => ScrapeEntry::new(item.title),
                         };
                         results.insert(hash, entry);

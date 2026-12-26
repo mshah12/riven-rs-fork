@@ -288,19 +288,14 @@ fn base_tokens(tokens: &[String]) -> Vec<String> {
         out.push(tokens[i].clone());
         i += 1;
     }
-    if out.len() > 1
-        && sequel_value(out.last().unwrap()).is_some()
-    {
+    if out.len() > 1 && sequel_value(out.last().unwrap()).is_some() {
         out.pop();
     }
     out
 }
 
 fn contains_contiguous(haystack: &[String], needle: &[String]) -> bool {
-    !needle.is_empty()
-        && haystack
-            .windows(needle.len())
-            .any(|w| w == needle)
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub fn select_movie_file<'a>(
@@ -315,30 +310,36 @@ pub fn select_movie_file<'a>(
 
     let mut best: Option<(i64, u64, &'a DownloadFile)> = None;
     for (file, parsed) in files {
-        let base_name = file
-            .filename
-            .rsplit('/')
-            .next()
-            .unwrap_or(&file.filename);
+        let base_name = file.filename.rsplit('/').next().unwrap_or(&file.filename);
         let file_tokens = title_tokens(base_name);
         // Title segment ends at the year or first release tag, so a
         // trailing "5.1" audio tag is never read as a sequel number.
         let seg_end = file_tokens
             .iter()
             .position(|t| {
-                t.parse::<i32>()
-                    .is_ok_and(|y| (1900..=2099).contains(&y))
+                t.parse::<i32>().is_ok_and(|y| (1900..=2099).contains(&y))
                     || matches!(
                         t.as_str(),
-                        "2160p" | "1080p" | "720p" | "480p" | "uhd" | "bluray" | "web" | "hdtv"
-                            | "remux" | "dvdrip" | "bdrip" | "webrip" | "webdl"
+                        "2160p"
+                            | "1080p"
+                            | "720p"
+                            | "480p"
+                            | "uhd"
+                            | "bluray"
+                            | "web"
+                            | "hdtv"
+                            | "remux"
+                            | "dvdrip"
+                            | "bdrip"
+                            | "webrip"
+                            | "webdl"
                     )
             })
             .unwrap_or(file_tokens.len());
         let seg = &file_tokens[..seg_end];
         let file_seq = sequel_number(seg);
-        let base_match = contains_contiguous(seg, &item_base)
-            || contains_contiguous(&file_tokens, &item_base);
+        let base_match =
+            contains_contiguous(seg, &item_base) || contains_contiguous(&file_tokens, &item_base);
         let exact = contains_contiguous(seg, &item_tokens)
             || contains_contiguous(&file_tokens, &item_tokens);
 
@@ -349,8 +350,7 @@ pub fn select_movie_file<'a>(
             // Sequel item, unmarked file from a different year is
             // another installment (Pokémon 3 vs Movie 2000).
             (Some(_), None) => {
-                base_match
-                    && matches!((item_year, parsed.year), (Some(a), Some(b)) if a != b)
+                base_match && matches!((item_year, parsed.year), (Some(a), Some(b)) if a != b)
             }
             (None, None) => false,
         };
@@ -398,9 +398,9 @@ mod tests {
         episode_vfs_path, is_persistable_video_file, is_sample_file, matches_episode_lookup,
         parse_file_path, select_episode_files, select_movie_file,
     };
-    use riven_core::types::DownloadFile;
     use crate::application::download::candidates::tests::media_item;
     use crate::discovery::ShowEpisode;
+    use riven_core::types::DownloadFile;
     use riven_db::entities::MediaItem;
 
     #[test]
@@ -478,7 +478,7 @@ mod tests {
             download_url: None,
             stream_url: None,
             usenet_info_hash: None,
-            usenet_file_index: None
+            usenet_file_index: None,
         }
     }
 
@@ -517,11 +517,7 @@ mod tests {
         dl_file(filename, file_size)
     }
 
-    fn pick<'a>(
-        title: &str,
-        year: i32,
-        files: &'a [DownloadFile],
-    ) -> Option<&'a str> {
+    fn pick<'a>(title: &str, year: i32, files: &'a [DownloadFile]) -> Option<&'a str> {
         let refs: Vec<(&DownloadFile, riven_rank::ParsedData)> = files
             .iter()
             .map(|f| (f, parse_file_path(&f.filename)))
@@ -534,19 +530,34 @@ mod tests {
         // Dec 16, 2026: Part II held Part III's file because the
         // pack's largest file won. Part III is biggest here too.
         let files = vec![
-            movie_file("Back.to.the.Future.1985.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv", 80_000),
-            movie_file("Back.to.the.Future.Part.II.1989.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv", 79_000),
-            movie_file("Back.to.the.Future.Part.III.1990.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv", 85_000),
+            movie_file(
+                "Back.to.the.Future.1985.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv",
+                80_000,
+            ),
+            movie_file(
+                "Back.to.the.Future.Part.II.1989.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv",
+                79_000,
+            ),
+            movie_file(
+                "Back.to.the.Future.Part.III.1990.2160p.UHD.BluRay.REMUX.HEVC.DV.TrueHD.Atmos.7.1.mkv",
+                85_000,
+            ),
         ];
-        assert!(pick("Back to the Future Part II", 1989, &files)
-            .unwrap()
-            .contains("Part.II"));
-        assert!(pick("Back to the Future", 1985, &files)
-            .unwrap()
-            .contains("Future.1985"));
-        assert!(pick("Back to the Future Part III", 1990, &files)
-            .unwrap()
-            .contains("Part.III"));
+        assert!(
+            pick("Back to the Future Part II", 1989, &files)
+                .unwrap()
+                .contains("Part.II")
+        );
+        assert!(
+            pick("Back to the Future", 1985, &files)
+                .unwrap()
+                .contains("Future.1985")
+        );
+        assert!(
+            pick("Back to the Future Part III", 1990, &files)
+                .unwrap()
+                .contains("Part.III")
+        );
     }
 
     #[test]
@@ -577,10 +588,7 @@ mod tests {
             1_900,
         )];
         assert_eq!(pick("Pokémon 3: The Movie", 2001, &poke2000), None);
-        let blade1 = vec![movie_file(
-            "Blade.1998.2160p.UHD.BluRay.REMUX.mkv",
-            83_000,
-        )];
+        let blade1 = vec![movie_file("Blade.1998.2160p.UHD.BluRay.REMUX.mkv", 83_000)];
         assert_eq!(pick("Blade II", 2002, &blade1), None);
     }
 
@@ -602,5 +610,4 @@ mod tests {
         )];
         assert!(pick("Dune: Part Two", 2024, &plain).is_some());
     }
-
 }

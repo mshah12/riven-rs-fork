@@ -20,12 +20,14 @@
     } from "#lib/gql/schema.js";
     import {
         ACTIVE_PLAYBACK_QUERY,
+        DEBRID_ACCOUNT_INFO_QUERY,
         EMPTY_TITLE_SUMMARY,
         INDEXER_STATS_QUERY,
         STATS_QUERY,
         USENET_HEALTH_QUERY,
         type ActivePlaybackResult,
         type DashboardStats,
+        type DebridAccountInfoResult,
         type IndexerStatsResult,
         type ServiceStatuses,
         type UsenetHealthResult
@@ -142,9 +144,25 @@
         };
 
         const interval = window.setInterval(refresh, 15000);
+
+        // Provider quota panel: refresh far less often than playback —
+        // each refresh is account-API traffic per store (server-cached
+        // 60s), and the countdowns tick locally from absolute timestamps.
+        const refreshDownloaders = async () => {
+            try {
+                const result =
+                    await gqlClient<DebridAccountInfoResult>(DEBRID_ACCOUNT_INFO_QUERY);
+                if (!cancelled) downloaderServices = result.debridAccountInfo ?? [];
+            } catch {
+                // keep the last snapshot
+            }
+        };
+        const downloaderInterval = window.setInterval(refreshDownloaders, 120_000);
+
         return () => {
             cancelled = true;
             window.clearInterval(interval);
+            window.clearInterval(downloaderInterval);
         };
     });
 </script>

@@ -22,6 +22,10 @@ mod links;
 mod torznab;
 
 pub use account::fetch_user_info;
+#[cfg(test)]
+use account::{
+    normalize_limit_used, parse_premiumize_account, parse_realdebrid_account, parse_torbox_account,
+};
 use downloads::parse_quota_interval;
 pub use downloads::{
     AddTorrentOutcome, add_newz, add_torrent, check_cache, download_result_from_files,
@@ -147,11 +151,48 @@ fn secs_until_next_midnight_utc(now_secs: u64) -> u64 {
 }
 
 fn store_unavailable_cooldown() -> Duration {
-    let now = std::time::SystemTime::now()
+    Duration::from_secs(secs_until_next_midnight_utc(now_unix_secs()))
+}
+
+/// Current Unix time in whole seconds (0 if the clock is before the epoch).
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or_default();
-    Duration::from_secs(secs_until_next_midnight_utc(now))
+        .unwrap_or_default()
+}
+
+/// RFC 3339 (UTC, second precision) for a Unix timestamp, matching the
+/// format the account parsers already emit for `premium_until`.
+pub fn rfc3339_from_unix(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs.cast_signed(), 0)
+        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_default()
+}
+
+/// Exact next midnight UTC after `now_secs`, RFC 3339 — when Premiumize's
+/// fair-use points refill (+100 daily at 00:00 UTC). Unlike the cooldown
+/// duration this is not floored at 60 s: it is a display timestamp, and
+/// "refills in 40 s" is the truthful countdown just before midnight.
+pub fn next_quota_refill_at(now_secs: u64) -> String {
+    rfc3339_from_unix((now_secs / 86_400 + 1) * 86_400)
+}
+
+/// When a fallthrough cooldown with `remaining_secs` left lifts, RFC 3339.
+pub fn blocked_until_at(now_secs: u64, remaining_secs: u64) -> String {
+    rfc3339_from_unix(now_secs.saturating_add(remaining_secs))
+}
+
+/// Why a store with `remaining_secs` of cooldown left is being skipped:
+/// long windows are quota exhaustion (fall through to the next provider),
+/// short ones are burst rate-limits. Same threshold `send_store` uses to
+/// pick `StoreUnavailable` over `StoreRateLimited`.
+pub fn blocked_reason(remaining_secs: u64) -> &'static str {
+    if remaining_secs > UNAVAILABLE_COOLDOWN_THRESHOLD_SECS {
+        "quota"
+    } else {
+        "rate_limit"
+    }
 }
 
 /// Detect a quota-exhaustion rejection: Premiumize fair-use points spent

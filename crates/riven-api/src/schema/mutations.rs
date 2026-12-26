@@ -7,6 +7,8 @@ mod usenet_health;
 use async_graphql::{Enum, MergedObject};
 use plugin_seerr::SeerrMutations;
 
+use crate::schema::blacklist::BlacklistMutations;
+
 /// Shared status enum returned by all structured mutation responses.
 #[derive(Enum, Copy, Clone, PartialEq, Eq)]
 pub enum MutationStatusText {
@@ -26,4 +28,5 @@ pub struct MutationRoot(
     streams::StreamsMutations,
     usenet_health::UsenetHealthMutations,
     SeerrMutations,
+    BlacklistMutations,
 );

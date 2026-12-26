@@ -147,6 +147,7 @@ async fn load_item_facts(item_id: i64) -> Result<Option<ItemFacts>> {
                     AND ms.stream_id NOT IN (
                         SELECT stream_id FROM media_item_blacklisted_streams
                         WHERE media_item_id = m.id
+                          AND (expires_at IS NULL OR expires_at > now())
                     )
               ) AS has_non_blacklisted_stream
            FROM media_items m WHERE m.id = $1"#,

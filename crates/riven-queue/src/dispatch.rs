@@ -161,7 +161,7 @@ impl JobQueue {
             .into_iter()
             .collect();
         if let Err(error) =
-            riven_db::repo::blacklist_streams_permanent_by_hashes(media_item_id, &info_hashes).await
+            riven_db::repo::blacklist_streams_by_hashes_with_reason(media_item_id, &info_hashes, riven_core::blacklist::BlacklistReason::Manual, None).await
         {
             tracing::warn!(
                 %error,

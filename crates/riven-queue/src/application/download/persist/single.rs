@@ -38,9 +38,7 @@ pub async fn persist_movie(
     // a trilogy pack ranked for Part II handed it Part III's file
     // (Dec 16, 2026). select_movie_file verifies sequel/year per
     // inner file; None blacklists and falls through candidates.
-    let file = if let Some(selected) =
-        select_movie_file(&item.title, item.year, &video_files)
-    {
+    let file = if let Some(selected) = select_movie_file(&item.title, item.year, &video_files) {
         selected
     } else {
         // Blacklist only — this is one candidate among possibly many the
@@ -56,7 +54,13 @@ pub async fn persist_movie(
             title = %item.title,
             "no movie file matching this title/sequel — blacklisting stream"
         );
-        blacklist_stream(id, info_hash, &item.title).await;
+        blacklist_stream(
+            id,
+            info_hash,
+            &item.title,
+            riven_core::blacklist::BlacklistReason::WrongSequel,
+        )
+        .await;
         return false;
     };
 
@@ -83,7 +87,13 @@ pub async fn persist_movie(
             id, info_hash = %info_hash, filename = %file.filename,
             "matched movie file has no playable URL — blacklisting stream"
         );
-        blacklist_stream(id, info_hash, &item.title).await;
+        blacklist_stream(
+            id,
+            info_hash,
+            &item.title,
+            riven_core::blacklist::BlacklistReason::DeadData,
+        )
+        .await;
         return false;
     }
 
@@ -274,7 +284,13 @@ pub async fn persist_episode(
             title = %item.title,
             "no playable torrent file matched episode — blacklisting stream"
         );
-        blacklist_stream(id, info_hash, &item.title).await;
+        blacklist_stream(
+            id,
+            info_hash,
+            &item.title,
+            riven_core::blacklist::BlacklistReason::DeadData,
+        )
+        .await;
         return false;
     }
 

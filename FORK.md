@@ -46,3 +46,13 @@ deploy with `pull_policy: never` so upstream never overwrites the fork.
 Binary favicon/avatar assets under `frontend/static/` are upstream files
 and were not included in the initial snapshot push (connector is
 UTF-8-only); restore them from upstream commit `8783087` if needed.
+
+## Phase 1 (Dec 26, 2026)
+- Blacklist TTL/reason/audit: reason/provider/created/expires, quota-era 24h,
+  unknown backfill expires 7d, dead/wrong-sequel/AI/manual permanent;
+  `blacklistedStreams` query + `unblacklistStream` mutation.
+- Manual pick rejection returns blacklist reason/expiry; `force=true` overrides.
+- Provider quota panel/API: Premiumize limit_used + midnight-UTC refill,
+  TorBox cooldown, RD health, blocked-until/reason; blocked stores stay visible.
+- Link-rot repair candidates 2->6 with release-group/hash diversity
+  (external automation script, not in this repo).

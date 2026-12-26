@@ -1,5 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
+use riven_core::blacklist::BlacklistReason;
 use riven_core::entities::{
     filesystem_entries, media_item_blacklisted_streams, media_item_streams, media_items, streams,
 };
@@ -7,8 +8,8 @@ use riven_core::types::FileSystemEntryType;
 use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult,
-    QueryFilter, QuerySelect, Statement,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -132,7 +133,7 @@ pub async fn delete_orphan_streams() -> Result<u64> {
             DbBackend::Postgres,
             "DELETE FROM streams s \
              WHERE NOT EXISTS (SELECT 1 FROM media_item_streams m WHERE m.stream_id = s.id) \
-               AND NOT EXISTS (SELECT 1 FROM media_item_blacklisted_streams b WHERE b.stream_id = s.id) \
+               AND NOT EXISTS (SELECT 1 FROM media_item_blacklisted_streams b WHERE b.stream_id = s.id AND (b.expires_at IS NULL OR b.expires_at > now())) \
                AND NOT EXISTS (SELECT 1 FROM media_items i WHERE i.active_stream_id = s.id) \
                AND NOT EXISTS (SELECT 1 FROM filesystem_entries f WHERE f.stream_id = s.id)",
         ))
@@ -221,7 +222,8 @@ fn build_stream_query(ranks: &ResolutionRanks, limit_one: bool) -> String {
            JOIN media_item_streams ms ON s.id = ms.stream_id
            WHERE ms.media_item_id = $1
              AND s.id NOT IN (
-                 SELECT stream_id FROM media_item_blacklisted_streams WHERE media_item_id = $1
+                 SELECT stream_id FROM media_item_blacklisted_streams
+                 WHERE media_item_id = $1 AND (expires_at IS NULL OR expires_at > now())
              )
            ORDER BY
                s.rank DESC NULLS LAST,
@@ -248,33 +250,68 @@ fn build_stream_query(ranks: &ResolutionRanks, limit_one: bool) -> String {
     )
 }
 
+/// Scrape-time clear: drop non-permanent entries (fresh scrape re-judges
+/// them) and any expired entry, including backfilled unknown rows whose
+/// legacy `permanent` flag is still true.
 pub async fn clear_blacklisted_streams(media_item_id: i64) -> Result<()> {
     media_item_blacklisted_streams::Entity::delete_many()
         .filter(media_item_blacklisted_streams::Column::MediaItemId.eq(media_item_id))
-        .filter(media_item_blacklisted_streams::Column::Permanent.eq(false))
+        .filter(
+            Condition::any()
+                .add(media_item_blacklisted_streams::Column::Permanent.eq(false))
+                .add(media_item_blacklisted_streams::Column::ExpiresAt.lte(Utc::now())),
+        )
         .exec(orm())
         .await?;
     super::state::recompute(&[media_item_id]).await?;
     Ok(())
 }
 
-/// Permanently blacklist a stream (by usenet/release info hash) for an item, so
-/// it survives the scrape-time blacklist clear. Used when the health check
-/// confirms a release is broken. Returns `false` if no matching stream row.
-pub async fn blacklist_stream_permanent_by_hash(
-    media_item_id: i64,
-    info_hash: &str,
-) -> Result<bool> {
-    Ok(blacklist_streams_permanent_by_hashes(media_item_id, &[info_hash]).await? > 0)
+/// One blacklist row joined with its stream, for audit display.
+#[derive(Debug, Clone)]
+pub struct BlacklistedStream {
+    pub media_item_id: i64,
+    pub stream_id: i64,
+    pub info_hash: String,
+    /// Release title from parsed data, when the scraper recorded one.
+    pub title: Option<String>,
+    pub reason: BlacklistReason,
+    pub provider: Option<String>,
+    pub permanent: bool,
+    pub created_at: chrono::DateTime<Utc>,
+    pub expires_at: Option<chrono::DateTime<Utc>>,
+    /// False once `expires_at` has passed: the row is audit history only
+    /// and no longer excludes the stream.
+    pub active: bool,
 }
 
-/// Permanently blacklist every matching stream in one lookup and one upsert.
-///
-/// Returns the number of supplied hashes that matched a stream. State is
-/// recomputed once for the whole batch.
-pub async fn blacklist_streams_permanent_by_hashes(
+/// Blacklist a stream (by info hash) for an item with an audit reason.
+/// The reason decides permanence/TTL (see `riven_core::blacklist`):
+/// dead-data / wrong-sequel / ai-upscale / manual are permanent and
+/// survive the scrape-time clear; quota-era auto-expires in 24h and
+/// unknown in 7d. Re-blacklisting refreshes reason/provider/timestamp,
+/// so a resurfaced unknown row re-judged as dead becomes permanent.
+/// Returns `false` if no matching stream row.
+pub async fn blacklist_stream_by_hash_with_reason(
+    media_item_id: i64,
+    info_hash: &str,
+    reason: BlacklistReason,
+    provider: Option<&str>,
+) -> Result<bool> {
+    Ok(
+        blacklist_streams_by_hashes_with_reason(media_item_id, &[info_hash], reason, provider)
+            .await?
+            > 0,
+    )
+}
+
+/// Batch form of [`blacklist_stream_by_hash_with_reason`]: one lookup and
+/// one upsert. Returns how many supplied hashes matched a stream.
+pub async fn blacklist_streams_by_hashes_with_reason(
     media_item_id: i64,
     info_hashes: &[&str],
+    reason: BlacklistReason,
+    provider: Option<&str>,
 ) -> Result<usize> {
     if info_hashes.is_empty() {
         return Ok(0);
@@ -291,12 +328,17 @@ pub async fn blacklist_streams_permanent_by_hashes(
         return Ok(0);
     }
 
+    let now = Utc::now();
     let models = stream_ids
         .iter()
         .map(|&stream_id| media_item_blacklisted_streams::ActiveModel {
             media_item_id: Set(media_item_id),
             stream_id: Set(stream_id),
-            permanent: Set(true),
+            permanent: Set(reason.is_permanent()),
+            reason: Set(reason.as_str().to_owned()),
+            provider: Set(provider.map(str::to_owned)),
+            created_at: Set(now),
+            expires_at: Set(reason.expires_at(now)),
         });
     media_item_blacklisted_streams::Entity::insert_many(models)
         .on_conflict(
@@ -304,7 +346,13 @@ pub async fn blacklist_streams_permanent_by_hashes(
                 media_item_blacklisted_streams::Column::MediaItemId,
                 media_item_blacklisted_streams::Column::StreamId,
             ])
-            .update_column(media_item_blacklisted_streams::Column::Permanent)
+            .update_columns([
+                media_item_blacklisted_streams::Column::Permanent,
+                media_item_blacklisted_streams::Column::Reason,
+                media_item_blacklisted_streams::Column::Provider,
+                media_item_blacklisted_streams::Column::CreatedAt,
+                media_item_blacklisted_streams::Column::ExpiresAt,
+            ])
             .to_owned(),
         )
         .exec_without_returning(orm())
@@ -314,6 +362,96 @@ pub async fn blacklist_streams_permanent_by_hashes(
     // out of `Scraped`; recompute so the derived state can't go stale.
     super::state::recompute(&[media_item_id]).await?;
     Ok(stream_ids.len())
+}
+
+/// Permanently blacklist a stream confirmed broken (dead data).
+/// Kept for existing health-check / download callers.
+pub async fn blacklist_stream_permanent_by_hash(
+    media_item_id: i64,
+    info_hash: &str,
+) -> Result<bool> {
+    blacklist_stream_by_hash_with_reason(media_item_id, info_hash, BlacklistReason::DeadData, None)
+        .await
+}
+
+/// Batch form of [`blacklist_stream_permanent_by_hash`].
+pub async fn blacklist_streams_permanent_by_hashes(
+    media_item_id: i64,
+    info_hashes: &[&str],
+) -> Result<usize> {
+    blacklist_streams_by_hashes_with_reason(
+        media_item_id,
+        info_hashes,
+        BlacklistReason::DeadData,
+        None,
+    )
+    .await
+}
+
+/// Every blacklist row for an item (active and expired), newest first.
+pub async fn list_blacklisted_streams(media_item_id: i64) -> Result<Vec<BlacklistedStream>> {
+    let rows = media_item_blacklisted_streams::Entity::find()
+        .filter(media_item_blacklisted_streams::Column::MediaItemId.eq(media_item_id))
+        .order_by_desc(media_item_blacklisted_streams::Column::CreatedAt)
+        .all(orm())
+        .await?;
+    let stream_ids: Vec<i64> = rows.iter().map(|r| r.stream_id).collect();
+    let streams_by_id: std::collections::HashMap<i64, streams::Model> = streams::Entity::find()
+        .filter(streams::Column::Id.is_in(stream_ids))
+        .all(orm())
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let now = Utc::now();
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let stream = streams_by_id.get(&row.stream_id);
+            BlacklistedStream {
+                media_item_id: row.media_item_id,
+                stream_id: row.stream_id,
+                info_hash: stream.map(|s| s.info_hash.clone()).unwrap_or_default(),
+                title: stream
+                    .and_then(|s| s.parsed_data.as_ref())
+                    .and_then(|d| d.get("raw_title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                reason: BlacklistReason::parse(&row.reason),
+                provider: row.provider,
+                permanent: row.permanent,
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+                active: riven_core::blacklist::is_active(row.expires_at, now),
+            }
+        })
+        .collect())
+}
+
+/// The active blacklist entry for one stream of an item, if any. This is
+/// what a manual pick is rejected by; expired rows return `None`.
+pub async fn get_active_blacklist_entry(
+    media_item_id: i64,
+    info_hash: &str,
+) -> Result<Option<BlacklistedStream>> {
+    Ok(list_blacklisted_streams(media_item_id)
+        .await?
+        .into_iter()
+        .find(|entry| entry.active && entry.info_hash.eq_ignore_ascii_case(info_hash)))
+}
+
+/// Remove one blacklist row (by stream id), making the stream eligible
+/// again immediately. Returns `false` if no such row.
+pub async fn unblacklist_stream(media_item_id: i64, stream_id: i64) -> Result<bool> {
+    let result = media_item_blacklisted_streams::Entity::delete_many()
+        .filter(media_item_blacklisted_streams::Column::MediaItemId.eq(media_item_id))
+        .filter(media_item_blacklisted_streams::Column::StreamId.eq(stream_id))
+        .exec(orm())
+        .await?;
+    if result.rows_affected > 0 {
+        super::state::recompute(&[media_item_id]).await?;
+    }
+    Ok(result.rows_affected > 0)
 }
 
 /// Load resolution ranks from the `rank_settings` DB key.
@@ -993,7 +1131,13 @@ pub async fn blacklist_and_remove_filesystem_entry(entry_id: i64) -> Result<bool
     if let Some(stream_id) = entry.stream_id
         && let Some(stream) = streams::Entity::find_by_id(stream_id).one(orm()).await?
     {
-        blacklist_stream_permanent_by_hash(entry.media_item_id, &stream.info_hash).await?;
+        blacklist_stream_by_hash_with_reason(
+            entry.media_item_id,
+            &stream.info_hash,
+            BlacklistReason::Manual,
+            None,
+        )
+        .await?;
 
         // A season/show-pack release is linked to (and selected as a
         // candidate against) the *season's or show's* own media_item_id —
@@ -1007,10 +1151,22 @@ pub async fn blacklist_and_remove_filesystem_entry(entry_id: i64) -> Result<bool
             super::hierarchy::get_media_item_hierarchy(entry.media_item_id).await?
         {
             if let Some(season_id) = hierarchy.resolved_season_id {
-                blacklist_stream_permanent_by_hash(season_id, &stream.info_hash).await?;
+                blacklist_stream_by_hash_with_reason(
+                    season_id,
+                    &stream.info_hash,
+                    BlacklistReason::Manual,
+                    None,
+                )
+                .await?;
             }
             if let Some(show_id) = hierarchy.resolved_show_id {
-                blacklist_stream_permanent_by_hash(show_id, &stream.info_hash).await?;
+                blacklist_stream_by_hash_with_reason(
+                    show_id,
+                    &stream.info_hash,
+                    BlacklistReason::Manual,
+                    None,
+                )
+                .await?;
             }
         }
     }

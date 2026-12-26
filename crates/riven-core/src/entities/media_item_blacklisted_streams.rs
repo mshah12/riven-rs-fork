@@ -11,6 +11,14 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub stream_id: i64,
     pub permanent: bool,
+    /// `BlacklistReason::as_str` value; see `crate::blacklist`.
+    pub reason: String,
+    /// Provider the stream was judged on (e.g. "realdebrid"), when known.
+    pub provider: Option<String>,
+    pub created_at: DateTimeUtc,
+    /// NULL = permanent. A past expiry makes the row inactive even when
+    /// `permanent` is true (pre-audit backfill).
+    pub expires_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -173,7 +173,126 @@ fn unavailable_cooldown_runs_until_next_midnight_utc() {
     // next refill is 6h later at midnight UTC.
     let day_start = 86_400 * 20_000;
     assert_eq!(secs_until_next_midnight_utc(day_start), 86_400);
-    assert_eq!(secs_until_next_midnight_utc(day_start + 18 * 3600), 6 * 3600);
+    assert_eq!(
+        secs_until_next_midnight_utc(day_start + 18 * 3600),
+        6 * 3600
+    );
     // Just before midnight still pauses at least a minute.
     assert_eq!(secs_until_next_midnight_utc(day_start + 86_399), 60);
+}
+
+#[test]
+fn normalize_limit_used_accepts_fraction_and_percentage() {
+    assert_eq!(normalize_limit_used(0.0), Some(0.0));
+    assert_eq!(normalize_limit_used(0.42), Some(0.42));
+    assert_eq!(normalize_limit_used(1.0), Some(1.0));
+    // A provider switching to percent must not render as 4200%.
+    assert_eq!(normalize_limit_used(42.0), Some(0.42));
+    assert_eq!(normalize_limit_used(150.0), Some(1.0));
+    assert_eq!(normalize_limit_used(-0.1), None);
+    assert_eq!(normalize_limit_used(f64::NAN), None);
+    assert_eq!(normalize_limit_used(f64::INFINITY), None);
+}
+
+#[test]
+fn premiumize_account_parses_limit_used_and_refill() {
+    // 2026-12-26T18:00:00Z; refill is the next midnight UTC.
+    let now = 1_798_308_000;
+    let body = serde_json::json!({
+        "status": "success",
+        "premium_until": 1_800_000_000,
+        "limit_used": 0.973
+    });
+    let extra = parse_premiumize_account(&body, now);
+    assert_eq!(extra.limit_used, Some(0.973));
+    assert_eq!(
+        extra.quota_refill_at.as_deref(),
+        Some("2026-12-27T00:00:00Z")
+    );
+    assert_eq!(
+        extra.premium_until.as_deref(),
+        Some(rfc3339_from_unix(1_800_000_000).as_str())
+    );
+
+    // Missing/zero fields degrade to None, refill still known.
+    let extra = parse_premiumize_account(&serde_json::json!({}), now);
+    assert_eq!(extra.limit_used, None);
+    assert_eq!(extra.premium_until, None);
+    assert!(extra.quota_refill_at.is_some());
+}
+
+#[test]
+fn torbox_account_cooldown_doubles_as_refill() {
+    let body = serde_json::json!({
+        "data": {
+            "premium_expires_at": "2027-01-15T00:00:00Z",
+            "cooldown_until": "2026-12-27T00:00:00Z",
+            "total_downloaded": 123_456
+        }
+    });
+    let extra = parse_torbox_account(&body);
+    assert_eq!(
+        extra.cooldown_until.as_deref(),
+        Some("2026-12-27T00:00:00Z")
+    );
+    assert_eq!(extra.quota_refill_at, extra.cooldown_until);
+    assert_eq!(extra.total_downloaded_bytes, Some(123_456));
+    assert_eq!(extra.limit_used, None);
+
+    let extra = parse_torbox_account(&serde_json::json!({"data": {"cooldown_until": null}}));
+    assert_eq!(extra.cooldown_until, None);
+    assert_eq!(extra.quota_refill_at, None);
+}
+
+#[test]
+fn realdebrid_account_parses_premium_health_fields() {
+    let body = serde_json::json!({
+        "username": "someone",
+        "expiration": "2027-06-01T00:00:00Z",
+        "points": 250
+    });
+    let extra = parse_realdebrid_account(&body);
+    assert_eq!(extra.username.as_deref(), Some("someone"));
+    assert_eq!(extra.premium_until.as_deref(), Some("2027-06-01T00:00:00Z"));
+    assert_eq!(extra.points, Some(250));
+    assert_eq!(extra.limit_used, None);
+    assert_eq!(extra.quota_refill_at, None);
+}
+
+#[test]
+fn blocked_reason_splits_quota_from_rate_limit_at_threshold() {
+    assert_eq!(blocked_reason(60), "rate_limit");
+    assert_eq!(
+        blocked_reason(UNAVAILABLE_COOLDOWN_THRESHOLD_SECS),
+        "rate_limit"
+    );
+    assert_eq!(
+        blocked_reason(UNAVAILABLE_COOLDOWN_THRESHOLD_SECS + 1),
+        "quota"
+    );
+    // A until-midnight quota block is hours long.
+    assert_eq!(blocked_reason(6 * 3600), "quota");
+}
+
+#[test]
+fn quota_refill_and_blocked_until_are_exact_timestamps() {
+    let day_start = 86_400 * 20_000;
+    // Exactly midnight: refill is the *next* midnight, a full day out.
+    assert_eq!(
+        next_quota_refill_at(day_start),
+        rfc3339_from_unix(day_start + 86_400)
+    );
+    assert_eq!(
+        next_quota_refill_at(day_start + 18 * 3600),
+        rfc3339_from_unix(day_start + 86_400)
+    );
+    // Just before midnight the countdown is seconds, not floored to 60.
+    assert_eq!(
+        next_quota_refill_at(day_start + 86_399),
+        rfc3339_from_unix(day_start + 86_400)
+    );
+    assert_eq!(
+        blocked_until_at(day_start, 3600),
+        rfc3339_from_unix(day_start + 3600)
+    );
 }

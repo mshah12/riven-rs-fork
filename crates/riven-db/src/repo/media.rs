@@ -1,10 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
-use riven_core::entities::{item_requests, media_item_blacklisted_streams, media_items, streams};
+use riven_core::entities::{item_requests, media_items};
 use riven_core::types::*;
 use sea_orm::ActiveValue::{NotSet, Set, Unchanged};
 use sea_orm::ExprTrait;
-use sea_orm::sea_query::{Expr, NullOrdering, OnConflict};
+use sea_orm::sea_query::{Expr, NullOrdering};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, EntityTrait, Order, QueryFilter, QueryOrder,
     QuerySelect,
@@ -403,7 +403,10 @@ pub async fn update_scraped(id: i64) -> Result<()> {
         // happened. Without this, such an item's `last_scrape_attempt_at`
         // stays NULL forever and it gets re-scraped on every retry tick
         // with no cooldown at all.
-        .col_expr(media_items::Column::LastScrapeAttemptAt, Expr::cust("NOW()"))
+        .col_expr(
+            media_items::Column::LastScrapeAttemptAt,
+            Expr::cust("NOW()"),
+        )
         .col_expr(media_items::Column::UpdatedAt, Expr::cust("NOW()"))
         .filter(media_items::Column::Id.eq(id))
         .exec(orm())
@@ -448,41 +451,6 @@ pub async fn transition_unreleased_aired() -> Result<Vec<i64>> {
         .into_tuple()
         .all(orm())
         .await?)
-}
-
-pub async fn blacklist_stream_by_hash(media_item_id: i64, info_hash: &str) -> Result<()> {
-    let stream_id: Option<i64> = streams::Entity::find()
-        .filter(streams::Column::InfoHash.eq(info_hash))
-        .select_only()
-        .column(streams::Column::Id)
-        .into_tuple()
-        .one(orm())
-        .await?;
-    if let Some(stream_id) = stream_id {
-        let insert = media_item_blacklisted_streams::Entity::insert(
-            media_item_blacklisted_streams::ActiveModel {
-                media_item_id: Set(media_item_id),
-                stream_id: Set(stream_id),
-                ..Default::default()
-            },
-        )
-        .on_conflict(
-            OnConflict::columns([
-                media_item_blacklisted_streams::Column::MediaItemId,
-                media_item_blacklisted_streams::Column::StreamId,
-            ])
-            .do_nothing()
-            .to_owned(),
-        );
-        // `do_nothing` + an existing row surfaces as `RecordNotInserted`; that
-        // is the ON CONFLICT DO NOTHING no-op, not an error.
-        match insert.exec(orm()).await {
-            Ok(_) | Err(sea_orm::DbErr::RecordNotInserted) => {}
-            Err(error) => return Err(error.into()),
-        }
-        super::state::recompute(&[media_item_id]).await?;
-    }
-    Ok(())
 }
 
 pub async fn increment_failed_attempts(id: i64) -> Result<()> {

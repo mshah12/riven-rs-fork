@@ -38,6 +38,31 @@ type AudioTrack {
 	language: String
 }
 
+type BlacklistedStream {
+	mediaItemId: Int!
+	streamId: Int!
+	infoHash: String!
+	title: String
+	"""
+	dead-data | quota-era | wrong-sequel | ai-upscale | manual | unknown
+	"""
+	reason: String!
+	provider: String
+	permanent: Boolean!
+	"""
+	RFC 3339.
+	"""
+	createdAt: String!
+	"""
+	RFC 3339; null = permanent.
+	"""
+	expiresAt: String
+	"""
+	False once expired: audit history only, stream is eligible again.
+	"""
+	active: Boolean!
+}
+
 """
 One cache's live figures.
 """
@@ -137,15 +162,60 @@ The input/output is a string in RFC3339 format.
 """
 scalar DateTime
 
+"""
+Read-only snapshot of one debrid store's account + quota state, for the
+dashboard's provider quota panel. Never carries credentials: the plugin
+that fills this in uses the stored API key server-side only and returns
+just the fields below.
+
+Every field past `store` is optional because a store that is currently
+blocked (quota exhausted / rate-limited) cannot be asked about its
+account at all — it still gets an entry, with `blocked_until` set and the
+account fields empty, instead of vanishing from the panel exactly when
+the user most wants to see it.
+"""
 type DebridUserInfo {
 	store: String!
 	email: String
 	username: String
 	subscriptionStatus: String
 	premiumUntil: String
+	"""
+	Provider-reported cooldown end (TorBox `cooldown_until`), RFC 3339.
+	"""
 	cooldownUntil: String
 	totalDownloadedBytes: Int
 	points: Int
+	"""
+	Fair-use quota consumed, as a fraction in `0.0..=1.0`
+	(Premiumize `limit_used`). `None` for stores that do not report one.
+	"""
+	limitUsed: Float
+	"""
+	When the quota next refills, RFC 3339: next midnight UTC for
+	Premiumize's daily fair-use points; the cooldown end for TorBox.
+	"""
+	quotaRefillAt: String
+	"""
+	When riven's own fallthrough cooldown for this store lifts, RFC 3339.
+	Set while the store is being skipped (quota exhausted or
+	rate-limited); `None` when the store is in normal rotation.
+	"""
+	blockedUntil: String
+	"""
+	Why the store is blocked: `"quota"` (long refill window, downloads
+	fall through to the next provider) or `"rate_limit"` (short pause).
+	"""
+	blockedReason: String
+	"""
+	riven's rolling health score for the store (successes minus
+	failures, decaying over a week). Higher is healthier.
+	"""
+	healthScore: Int
+	"""
+	When this snapshot was taken, RFC 3339, so countdowns can be aged.
+	"""
+	checkedAt: String
 }
 
 type DiscoveredStream {
@@ -845,7 +915,11 @@ type MutationRoot {
 		"""
 		Which ranking profile (e.g. "hd", "ultra_hd") this manually chosen stream should be attributed to. When set, the resulting file gets a profile-tagged path so it coexists alongside other profiles' files instead of overwriting whichever file already occupies the item's default path.
 		"""
-		profileName: String
+		profileName: String,
+		"""
+		Override an active blacklist entry for this stream             (unblacklists it first). Without this, picking a blacklisted             stream is rejected with the blacklist reason instead of             silently doing nothing.
+		"""
+		force: Boolean
 	): String!
 	"""
 	Re-acquire a usenet title whose release is broken (missing data) or was
@@ -871,6 +945,10 @@ type MutationRoot {
 	request — so users don't have to wait for the next poll cycle.
 	"""
 	seerrHandleWebhook(payload: JSON!): Boolean!
+	"""
+	Remove one blacklist row; the stream is eligible again immediately.
+	"""
+	unblacklistStream(itemId: Int!, streamId: Int!): Boolean!
 }
 
 """
@@ -1103,6 +1181,10 @@ type QueryRoot {
 	from memory once a minute, so the newest activity can lag by that much.
 	"""
 	indexerStats: [IndexerStats!]!
+	"""
+	All blacklist rows for an item (active and expired), newest first.
+	"""
+	blacklistedStreams(itemId: Int!): [BlacklistedStream!]!
 	stats: LibraryStats!
 	"""
 	Get completed-item activity counts grouped by date (past year).
@@ -1114,7 +1196,12 @@ type QueryRoot {
 	"""
 	yearReleases: [YearRelease!]!
 	"""
-	Get debrid account information for all configured stores.
+	Read-only provider quota panel data: per configured debrid store,
+	account/premium state, fair-use `limitUsed` and `quotaRefillAt`
+	(Premiumize), provider `cooldownUntil` (TorBox), riven's fallthrough
+	`blockedUntil`/`blockedReason`, and the store `healthScore`. A
+	blocked store is included as a stub rather than omitted. Cached
+	60 s; see `DebridAccountInfoCache`. Never returns credentials.
 	"""
 	debridAccountInfo: [DebridUserInfo!]!
 	"""

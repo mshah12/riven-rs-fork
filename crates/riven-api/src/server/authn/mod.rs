@@ -102,7 +102,10 @@ pub fn router() -> axum::Router<ApiState> {
         .route("/sign-up/email", post(password::sign_up))
         .route("/sign-out", post(account::sign_out))
         .route("/change-password", post(password::change_password))
-        .route("/request-password-reset", post(password::request_password_reset))
+        .route(
+            "/request-password-reset",
+            post(password::request_password_reset),
+        )
         .route("/reset-password", post(password::reset_password))
         .route("/change-email", post(account::change_email))
         .route("/update-user", post(account::update_user))
@@ -112,14 +115,26 @@ pub fn router() -> axum::Router<ApiState> {
         .route("/list-sessions", get(account::list_sessions))
         .route("/sign-in/social", post(oauth::sign_in_social))
         .route("/callback/{provider}", get(oauth::callback))
-        .route("/passkey/generate-register-options", get(passkey::generate_register_options))
-        .route("/passkey/verify-registration", post(passkey::verify_registration))
+        .route(
+            "/passkey/generate-register-options",
+            get(passkey::generate_register_options),
+        )
+        .route(
+            "/passkey/verify-registration",
+            post(passkey::verify_registration),
+        )
         .route(
             "/passkey/generate-authenticate-options",
             get(passkey::generate_authenticate_options),
         )
-        .route("/passkey/verify-authentication", post(passkey::verify_authentication))
-        .route("/passkey/list-user-passkeys", get(passkey::list_user_passkeys))
+        .route(
+            "/passkey/verify-authentication",
+            post(passkey::verify_authentication),
+        )
+        .route(
+            "/passkey/list-user-passkeys",
+            get(passkey::list_user_passkeys),
+        )
         .route("/passkey/delete-passkey", post(passkey::delete_passkey))
         .route("/passkey/update-passkey", post(passkey::update_passkey))
         .route("/admin/list-users", get(account::list_users))

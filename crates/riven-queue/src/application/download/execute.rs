@@ -153,9 +153,7 @@ pub async fn attempt_download(
                 // never got as far as looking. Kept apart from real errors so
                 // the caller defers the job instead of letting the walk fall
                 // through to "no provider could fetch it", which blacklists.
-                Err(ref error)
-                    if error.is::<riven_core::http::ProviderUnavailableError>() =>
-                {
+                Err(ref error) if error.is::<riven_core::http::ProviderUnavailableError>() => {
                     verdict.saw_provider_unavailable = true;
                     tracing::debug!(
                         plugin = plugin_name,

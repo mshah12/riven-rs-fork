@@ -25,6 +25,7 @@ pub use tvdb::CoreTvdbQuery;
 pub use usenet_health::UsenetHealthQuery;
 
 use crate::schema::auth::ViewerQuery;
+use crate::schema::blacklist::BlacklistQuery;
 
 #[derive(MergedObject, Default)]
 pub struct CoreQuery(
@@ -40,4 +41,5 @@ pub struct CoreQuery(
     LogsQuery,
     UsenetHealthQuery,
     IndexerStatsQuery,
+    BlacklistQuery,
 );
