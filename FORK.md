@@ -67,3 +67,15 @@ UTF-8-only); restore them from upstream commit `8783087` if needed.
   episode identity at candidate level; sequel inner-file guard at persist.
 - Blacklist audit UI: pre-pick badge with season/episode target resolution,
   Unblacklist and Force Download buttons in manual scrape.
+
+## Phase 4 (Dec 26, 2026)
+- Persisted provider events (migration 043 `provider_events`): fresh
+  429 / quota-exhausted signals, verify-before-commit pass/dead,
+  dead-data blacklists recorded by riven; external link-rot backend
+  inserts `link_health_run`/`link_health_repaired`/`link_health_deferred`.
+  90-day retention pruned on run insert. Counters start at zero, never
+  backfilled.
+- Dashboard "Provider events & link health" panel: last link-health
+  run + detail, repaired/deferred (24h + total), per-provider
+  429/quota/dead-data/verify counters (24h + total) via
+  `providerEventCounters` + `linkHealthStatus` GraphQL queries.

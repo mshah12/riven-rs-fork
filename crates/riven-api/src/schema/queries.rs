@@ -27,6 +27,7 @@ pub use usenet_health::UsenetHealthQuery;
 use crate::schema::auth::ViewerQuery;
 use crate::schema::blacklist::BlacklistQuery;
 use crate::schema::phase3::Phase3Query;
+use crate::schema::phase4::Phase4Query;
 
 #[derive(MergedObject, Default)]
 pub struct CoreQuery(
@@ -44,4 +45,5 @@ pub struct CoreQuery(
     IndexerStatsQuery,
     BlacklistQuery,
     Phase3Query,
+    Phase4Query,
 );

@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(crate) mod auth;
 pub(crate) mod blacklist;
 pub(crate) mod phase3;
+pub(crate) mod phase4;
 pub mod discovery;
 mod helpers;
 mod metadata;

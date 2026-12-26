@@ -358,6 +358,16 @@ pub async fn blacklist_streams_by_hashes_with_reason(
         .exec_without_returning(orm())
         .await?;
 
+    if reason == BlacklistReason::DeadData {
+        super::record_provider_event(
+            provider,
+            super::KIND_DEAD_DATA,
+            Some(&format!("{} stream(s) blacklisted dead-data", stream_ids.len())),
+            Some(media_item_id),
+        )
+        .await;
+    }
+
     // Blacklisting changes `has_non_blacklisted_stream`, which can flip the item
     // out of `Scraped`; recompute so the derived state can't go stale.
     super::state::recompute(&[media_item_id]).await?;

@@ -43,6 +43,7 @@ macro_rules! sql_migrations {
                 migrations.push(Box::new(M040IndexerStats));
                 migrations.push(Box::new(M041SceneNumbering));
                 migrations.push(Box::new(M042BlacklistAudit));
+                migrations.push(Box::new(M043ProviderEvents));
                 migrations
             }
         }
@@ -77,6 +78,12 @@ sql_migration!(
     M042BlacklistAudit,
     "m042_blacklist_audit",
     "042_blacklist_audit.sql"
+);
+
+sql_migration!(
+    M043ProviderEvents,
+    "m043_provider_events",
+    "043_provider_events.sql"
 );
 
 sql_migration!(

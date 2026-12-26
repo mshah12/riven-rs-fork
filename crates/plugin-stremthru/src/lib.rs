@@ -88,6 +88,19 @@ fn store_score_key(store: &str) -> String {
     format!("plugin:stremthru:store-score:{store}")
 }
 
+/// Persist a provider event counter without blocking or failing the
+/// download path. Fresh signals only at call sites: a cooldown skip is
+/// the same incident, not a new 429/quota event.
+fn record_event(provider: &str, kind: &'static str, detail: String) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let provider = provider.to_owned();
+    tokio::spawn(async move {
+        riven_db::repo::record_provider_event(Some(&provider), kind, Some(&detail), None).await;
+    });
+}
+
 /// True when `error` is the per-store rate-limit signal, in which case it is
 /// logged here (warn when this call started the cooldown, debug when an
 /// active cooldown skipped the call). A throttled store isn't an unhealthy
@@ -97,6 +110,11 @@ fn handled_rate_limit(store: &str, error: &anyhow::Error) -> bool {
         return false;
     };
     if limited.fresh {
+        record_event(
+            store,
+            riven_db::repo::KIND_RATE_LIMIT_429,
+            format!("429; cooldown {}s", limited.retry_after.as_secs()),
+        );
         tracing::warn!(
             store,
             cooldown_secs = limited.retry_after.as_secs(),
@@ -121,6 +139,11 @@ fn handled_unavailable(store: &str, error: &anyhow::Error) -> bool {
         return false;
     };
     if unavailable.fresh {
+        record_event(
+            store,
+            riven_db::repo::KIND_QUOTA_EXHAUSTED,
+            format!("quota exhausted; refill cooldown {}s", unavailable.retry_after.as_secs()),
+        );
         tracing::warn!(
             store,
             cooldown_secs = unavailable.retry_after.as_secs(),
@@ -416,8 +439,21 @@ impl Plugin for StremthruPlugin {
                     )
                     .await
                     {
-                        ProbeOutcome::Alive => {}
+                        ProbeOutcome::Alive { probed } => {
+                            if probed {
+                                record_event(
+                                    attempt.store,
+                                    riven_db::repo::KIND_VERIFY_PASSED,
+                                    format!("multi-offset probe passed ({info_hash})"),
+                                );
+                            }
+                        }
                         ProbeOutcome::Dead => {
+                            record_event(
+                                attempt.store,
+                                riven_db::repo::KIND_VERIFY_DEAD,
+                                format!("multi-offset probe dead ({info_hash})"),
+                            );
                             adjust_store_score(&ctx.redis, attempt.store, -5).await;
                             tracing::warn!(
                                 store = attempt.store,
@@ -791,7 +827,10 @@ fn locked_link_store(link: &str) -> Option<&str> {
 /// `RateLimited`/`Unavailable` so the caller falls through without a
 /// health-score penalty or a blacklist verdict.
 enum ProbeOutcome {
-    Alive,
+    /// `probed` is false when nothing was read (no probeable file, or an
+    /// inconclusive network failure accepted the copy): that is not a
+    /// passed verification and must not inflate the verify counter.
+    Alive { probed: bool },
     Dead,
     RateLimited,
     Unavailable,
@@ -811,7 +850,7 @@ async fn probe_download_data(
     videos.sort_by_key(|f| std::cmp::Reverse(f.size));
     videos.truncate(3);
     if videos.is_empty() {
-        return ProbeOutcome::Alive;
+        return ProbeOutcome::Alive { probed: false };
     }
     let fractions: &[f64] = if videos.len() == 1 {
         &[0.0, 0.25, 0.5, 0.75]
@@ -846,6 +885,11 @@ async fn probe_download_data(
             match request.send().await {
                 Ok(mut response) => {
                     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        record_event(
+                            store,
+                            riven_db::repo::KIND_RATE_LIMIT_429,
+                            "429 on verify probe read".to_owned(),
+                        );
                         tracing::warn!(
                             store,
                             offset,
@@ -876,7 +920,7 @@ async fn probe_download_data(
                 }
                 Err(error) if error.is_connect() || error.is_timeout() => {
                     tracing::debug!(store, offset, error = %error, "probe inconclusive; accepting");
-                    return ProbeOutcome::Alive;
+                    return ProbeOutcome::Alive { probed: false };
                 }
                 Err(error) => {
                     tracing::warn!(store, offset, error = %error, "probe request failed; dead data");
@@ -885,7 +929,7 @@ async fn probe_download_data(
             }
         }
     }
-    ProbeOutcome::Alive
+    ProbeOutcome::Alive { probed: true }
 }
 
 /// Whether a store call failed to reach the store at all (as opposed to the

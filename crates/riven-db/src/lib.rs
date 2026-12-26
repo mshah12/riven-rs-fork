@@ -24,6 +24,13 @@ pub fn orm() -> &'static DatabaseConnection {
         .expect("SeaORM connection used before connect() initialised it")
 }
 
+/// Non-panicking [`orm`] for best-effort writers (provider event
+/// counters) that must no-op before `connect()` instead of crashing a
+/// download path or a unit test.
+pub fn try_orm() -> Option<&'static DatabaseConnection> {
+    ORM.get()
+}
+
 fn pool_size() -> u32 {
     let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get() as u32);
     (parallelism * 16).max(64)

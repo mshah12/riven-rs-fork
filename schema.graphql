@@ -244,6 +244,21 @@ type DiscoveredStream {
 	episodeNumber: Int
 }
 
+type DuplicateVersion {
+	entryId: Int!
+	mediaItemId: Int!
+	itemTitle: String!
+	infoHash: String!
+	originalFilename: String
+	fileSize: Int!
+	provider: String
+	resolution: String
+	rankingProfileName: String
+	path: String!
+	createdAt: String!
+	isKeeper: Boolean!
+}
+
 """
 Episode with its primary filesystem entry (media file only).
 """
@@ -482,6 +497,15 @@ type LibraryStats {
 	ongoing: Int!
 	partiallyCompleted: Int!
 	unreleased: Int!
+}
+
+type LinkHealthStatus {
+	lastRunAt: String
+	lastRunDetail: String
+	repaired24H: Int!
+	repairedTotal: Int!
+	deferred24H: Int!
+	deferredTotal: Int!
 }
 
 type LogEntry {
@@ -965,6 +989,10 @@ type MutationRoot {
 	Remove one blacklist row; the stream is eligible again immediately.
 	"""
 	unblacklistStream(itemId: Int!, streamId: Int!): Boolean!
+	"""
+	Collapse identical-hash copies, keeping canonical path/provider-best.
+	"""
+	dedupeIdenticalVersions(itemId: Int!): Int!
 }
 
 """
@@ -1093,6 +1121,23 @@ type ProductionCompany {
 	originCountry: String
 }
 
+type ProviderEventCounter {
+	provider: String!
+	kind: String!
+	last24H: Int!
+	total: Int!
+	lastAt: String
+}
+
+type ProviderMetric {
+	provider: String!
+	entries: Int!
+	totalGb: Float!
+	blacklistedActive: Int!
+	blacklistedDeadData: Int!
+	blacklistedQuotaEra: Int!
+}
+
 type QueryRoot {
 	viewer: Viewer!
 	mediaItemFullByTmdb(tmdbId: String!): MediaItemFull
@@ -1201,6 +1246,11 @@ type QueryRoot {
 	All blacklist rows for an item (active and expired), newest first.
 	"""
 	blacklistedStreams(itemId: Int!): [BlacklistedStream!]!
+	requestTimeline(itemId: Int!): [TimelineEvent!]!
+	duplicateVersions(itemId: Int): [DuplicateVersion!]!
+	providerMetrics: [ProviderMetric!]!
+	providerEventCounters: [ProviderEventCounter!]!
+	linkHealthStatus: LinkHealthStatus!
 	stats: LibraryStats!
 	"""
 	Get completed-item activity counts grouped by date (past year).
@@ -1498,6 +1548,13 @@ type SubscriptionRoot {
 type SubtitleTrack {
 	codec: String
 	language: String
+}
+
+type TimelineEvent {
+	at: String!
+	kind: String!
+	title: String!
+	detail: String!
 }
 
 type TmdbCollectionDetails {
