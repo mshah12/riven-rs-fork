@@ -23,6 +23,7 @@
     import ItemRequest from "#lib/components/media/riven/item-request.svelte";
     import ItemAction from "#lib/components/media/riven/item-action.svelte";
     import ItemManualScrape from "#lib/components/media/riven/item-manual-scrape.svelte";
+    import ItemOps from "#lib/components/media/riven/item-ops.svelte";
     import CollectionSheet from "#lib/components/media/collection-sheet.svelte";
     import StatusBadge from "#lib/components/media/status-badge.svelte";
     import LiveSeasons from "./live-seasons.svelte";
@@ -985,6 +986,7 @@
                             {/if}
                         </div>
 
+                        {#if riven?.id != null}<ItemOps itemId={riven.id} />{/if}
                         <!-- Metadata -->
                         <div
                             class="text-muted-foreground flex items-center gap-x-2.5 text-sm"

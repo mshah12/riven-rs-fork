@@ -8,6 +8,7 @@
     import ReleaseYearCard from "#lib/components/dashboard/release-year-card.svelte";
     import ServiceStatusCard from "#lib/components/dashboard/service-status-card.svelte";
     import DownloaderServicesGrid from "#lib/components/dashboard/downloader-services-grid.svelte";
+    import ProviderMetricsCard from "#lib/components/dashboard/provider-metrics-card.svelte";
     import WatchingNowCard from "#lib/components/dashboard/watching-now-card.svelte";
     import UsenetProvidersCard from "#lib/components/dashboard/usenet-providers-card.svelte";
     import UsenetActivityCard from "#lib/components/dashboard/usenet-activity-card.svelte";
@@ -208,6 +209,7 @@
     <ReleaseYearCard data={statistics?.yearReleases ?? []} />
     <ServiceStatusCard statuses={serviceStatuses} />
     <DownloaderServicesGrid services={downloaderServices} />
+    <ProviderMetricsCard />
     {#if indexerStats.length > 0}
         <IndexerStatsCard stats={indexerStats} />
     {/if}

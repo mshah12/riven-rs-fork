@@ -1,6 +1,7 @@
 pub mod hierarchy;
 pub mod indexer_stats;
 pub mod media;
+pub mod phase3;
 pub mod requests;
 pub mod state;
 pub mod stats;
@@ -11,6 +12,7 @@ pub mod usenet_traffic;
 pub use hierarchy::*;
 pub use indexer_stats::*;
 pub use media::*;
+pub use phase3::*;
 pub use requests::*;
 pub use state::*;
 pub use stats::*;

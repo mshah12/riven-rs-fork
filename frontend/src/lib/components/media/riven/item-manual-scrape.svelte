@@ -389,7 +389,7 @@
                                 </p>
                                 <button
                                     type="button"
-                                    class={`inline-flex w-fit items-center rounded-full border px-2.5 py-1 text-xs transition ${
+                                    class={`inline-flex w-fit items-center rounded-full border min-h-11 px-3 py-2 text-sm transition ${
                                         cachedOnly
                                             ? "border-emerald-400/40 bg-emerald-500/10 text-emerald-200"
                                             : "border-white/10 bg-transparent text-zinc-400"
@@ -401,7 +401,7 @@
                                 </button>
                                 <button
                                     type="button"
-                                    class="inline-flex w-fit items-center rounded-full border border-white/10 px-2.5 py-1 text-xs text-zinc-400 transition hover:border-white/20 hover:text-zinc-200"
+                                    class="inline-flex w-fit items-center rounded-full border border-white/10 min-h-11 px-3 py-2 text-sm text-zinc-400 transition hover:border-white/20 hover:text-zinc-200"
                                     onclick={() => {
                                         advancedOpen = !advancedOpen;
                                     }}>
