@@ -1,0 +1,181 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/riven-core",
+    "crates/riven-vfs",
+    "crates/riven-db",
+    "crates/riven-api",
+    "crates/riven-queue",
+    "crates/riven-rank",
+    "crates/riven-app",
+    "crates/riven-plugins",
+    "crates/plugin-tmdb",
+    "crates/plugin-tvdb",
+    "crates/plugin-zilean",
+    "crates/plugin-comet",
+    "crates/plugin-torrentio",
+    "crates/plugin-aiostreams",
+    "crates/plugin-stremthru",
+    "crates/plugin-plex",
+    "crates/plugin-seerr",
+    "crates/plugin-listrr",
+    "crates/plugin-mdblist",
+    "crates/plugin-subdl",
+    "crates/plugin-notifications",
+    "crates/plugin-webhooks",
+    "crates/plugin-emby-jellyfin",
+    "crates/plugin-calendar",
+    "crates/plugin-trakt",
+    "crates/plugin-dashboard",
+    "crates/plugin-newznab",
+    "crates/plugin-usenet",
+    "crates/riven-usenet",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "io-util"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# HTTP client
+reqwest = { version = "0.13", features = ["json", "rustls", "stream", "query", "form"], default-features = false }
+hyper = { version = "1", default-features = false }
+
+# Auth — implemented natively in riven-api (`server/authn`). WebAuthn is the
+# one part that stays a library: webauthn-rs is the standard Rust
+# implementation, and its serialized `Passkey` format matches what the
+# previous better-auth-rs setup stored, so registered credentials survive.
+webauthn-rs = { version = "0.5", features = ["conditional-ui"] }
+base64 = "0.23"
+uuid = { version = "1", features = ["v4"] }
+
+# ORM — entities/enums live in riven-core (the shared crate, à la riven-ts's
+# util-plugin-sdk); riven-db owns the connection, repositories and state hook.
+sea-orm = { version = "2.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-chrono", "with-json"] }
+
+# GraphQL
+async-graphql = { version = "7", features = ["chrono", "boxed-trait"] }
+async-graphql-axum = "7"
+
+# Web framework
+axum = { version = "0.8", features = ["json"] }
+tower-http = { version = "0.7", features = ["cors"] }
+
+# Redis
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+
+# Job queue
+apalis = { version = "1", features = ["limit"] }
+apalis-redis = "1"
+apalis-board-api = { version = "1", features = ["axum", "ui"] }
+
+# FUSE
+fuser = "0.18"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-appender = "0.2"
+tracing-log = "0.2"
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Config
+figment = { version = "0.10", features = ["env"] }
+
+# Utilities
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+regex = "1"
+strsim = "0.11"
+lru = "0.18"
+async-trait = "0.1"
+futures = "0.3"
+parking_lot = "0.12"
+dashmap = "6"
+bytes = "1"
+tokio-util = { version = "0.7", features = ["io"] }
+# Must match apalis-redis's ulid: riven-queue passes `Ulid` into apalis `Task`.
+ulid = "3"
+hmac = "0.13"
+sha2 = "0.11"
+md-5 = "0.11"
+hex = "0.4"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+aes = "0.9"
+cbc = "0.2"
+
+# Global allocator for the binary. The default on this target is musl's, which
+# returns large freed allocations to the kernel (`mmap` + `madvise`) and so
+# charges per-page first-touch faults on every re-allocation — measured at ~6 %
+# of CPU during 4K HDR streaming, against the ~700 KB article buffers the
+# streaming path churns through. `riven-usenet` used to carry its own free list
+# (`bufpool`) to route around that; mimalloc's thread-local free lists do the
+# same job for every allocation in the process rather than the two that module
+# covered, so the free list is gone.
+mimalloc = { version = "0.1", default-features = false }
+
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+
+[workspace.lints.clippy]
+# Don't Panic - prevent panics from unwraps. (Removed: indexing_slicing,
+# string_slice, panic, panic_in_result_fn — caused regressions in parser
+# code and test code where the lints misfire.)
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+get_unwrap = "warn"
+unwrap_in_result = "warn"
+unchecked_time_subtraction = "warn"
+
+# Don't Fail Silently - prevent dropped futures and swallowed errors.
+# (Removed: assertions_on_result_states — minor test ergonomics regression.)
+let_underscore_future = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn"
+map_err_ignore = "warn"
+
+# Don't Do Bad Async Stuff - prevent deadlocks and concurrency bugs
+await_holding_lock = "warn"
+await_holding_refcell_ref = "warn"
+if_let_mutex = "warn"  # only relevant on editions before 2024
+large_futures = "warn"
+
+# Don't Do Unsafe Things with Memory
+mem_forget = "warn"
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+unnecessary_safety_doc = "warn"
+unnecessary_safety_comment = "warn"
+
+# Don't Do Potentially Incorrect Things with Numbers.
+# (Removed: float_cmp, float_cmp_const — wrong for deterministic test values.)
+lossy_float_literal = "warn"
+cast_sign_loss = "warn"
+invalid_upcast_comparisons = "warn"
+
+# Don't Do Bad Things That are Easy to Avoid
+rc_mutex = "warn"
+debug_assert_with_mut_call = "warn"
+iter_not_returning_iterator = "warn"
+expl_impl_clone_on_copy = "warn"
+infallible_try_from = "warn"
+dbg_macro = "warn"
+
+# Don't `allow` Your Way Around These Lints - every suppression must be
+# a deliberate #[expect(..., reason = "…")] rather than a silent #[allow]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
