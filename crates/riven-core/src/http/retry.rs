@@ -1,0 +1,272 @@
+use std::str::FromStr;
+use std::time::{Duration, SystemTime};
+
+use reqwest::StatusCode;
+use reqwest::header::HeaderMap;
+use serde::Deserialize;
+use tokio::time::sleep;
+
+use super::rate_limit::ServiceState;
+use super::{HttpServiceProfile, RateLimitedError};
+
+pub(super) const BACKOFF_BASE_SECS: u64 = 5;
+const JITTER: f64 = 0.5;
+/// straight back to the configured rate and keeps hammering. 10 s is long
+/// enough to break a tight retry loop, short enough that legitimate transient
+/// 429s clear quickly.
+pub(super) const DEFAULT_429_PAUSE_SECS: u64 = 10;
+
+/// HTTP statuses that represent a *transient upstream failure* — the request
+/// reached the server (or a gateway in front of it) and bounced back with no
+/// useful application response. Treated the same as a transient socket error:
+fn is_retryable_status(status: StatusCode) -> bool {
+    status.as_u16() == 408 || status.is_server_error()
+}
+
+/// Returns `true` for transient network errors that warrant a retry (connection
+/// failures, timeouts, stale keep-alive races producing `IncompleteMessage`).
+fn is_transient(e: &reqwest::Error) -> bool {
+    if e.is_connect() || e.is_timeout() {
+        return true;
+    }
+    if e.is_request() {
+        use std::error::Error as StdError;
+        let mut src: Option<&dyn StdError> = Some(e);
+        while let Some(err) = src {
+            if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+                return hyper_err.is_incomplete_message();
+            }
+            src = err.source();
+        }
+        return false;
+    }
+    false
+}
+
+fn with_jitter(d: Duration) -> Duration {
+    let secs = d.as_secs_f64();
+    // Sub-second clock noise in [0, 1) is random enough for backoff jitter.
+    let rand = f64::from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos(),
+    ) / 1e9;
+    let jitter = secs * JITTER * (rand * 2.0 - 1.0);
+    Duration::from_secs_f64((secs + jitter).max(0.0))
+}
+
+/// Parse the `Retry-After` header as a duration. Supports both delay-seconds
+/// ("120") and HTTP-date ("Wed, 21 Oct 2015 07:28:00 GMT") forms.
+pub(super) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(value) {
+        let wait = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+        if wait > chrono::TimeDelta::zero() {
+            return Some(Duration::from_millis(
+                wait.num_milliseconds().cast_unsigned(),
+            ));
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct TraktRateLimitHeader {
+    remaining: Option<u64>,
+    until: Option<String>,
+}
+
+fn parse_trakt_rate_limit_pause(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("X-Ratelimit")?.to_str().ok()?.trim();
+    let header: TraktRateLimitHeader = serde_json::from_str(value).ok()?;
+
+    if header.remaining.unwrap_or(1) > 0 {
+        return None;
+    }
+
+    let until = header.until?;
+    let dt = chrono::DateTime::parse_from_rfc3339(&until).ok()?;
+    let wait = dt.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    if wait > chrono::TimeDelta::zero() {
+        return Some(Duration::from_millis(
+            wait.num_milliseconds().cast_unsigned(),
+        ));
+    }
+
+    None
+}
+
+fn parse_header<T: FromStr>(headers: &HeaderMap, name: &str) -> Option<T> {
+    headers.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+fn parse_discord_rate_limit_pause(headers: &HeaderMap) -> Option<Duration> {
+    let remaining = parse_header::<u64>(headers, "X-RateLimit-Remaining")?;
+    if remaining > 0 {
+        return None;
+    }
+
+    let reset_after = parse_header::<f64>(headers, "X-RateLimit-Reset-After")?;
+    if reset_after <= 0.0 {
+        return None;
+    }
+
+    Some(Duration::from_secs_f64(reset_after))
+}
+
+pub(super) fn parse_rate_limit_pause(
+    profile: &HttpServiceProfile,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<Duration> {
+    let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+        Some(parse_retry_after(headers).unwrap_or(Duration::from_secs(DEFAULT_429_PAUSE_SECS)))
+    } else {
+        None
+    };
+
+    let service_specific = match profile.name.as_ref() {
+        "trakt" => parse_trakt_rate_limit_pause(headers),
+        "discord_webhook" => parse_discord_rate_limit_pause(headers),
+        _ => None,
+    };
+
+    match (retry_after, service_specific) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(delay), None) | (None, Some(delay)) => Some(delay),
+        (None, None) => None,
+    }
+}
+
+/// Returns [`RateLimitedError`] rather than blocking when the service's
+/// limiter cannot supply a token promptly, so the caller can requeue the job
+/// and free its worker slot — matching riven-ts, where a rate-limited job is
+/// handed back via `Worker.RateLimitError()` instead of waiting in place.
+pub(super) async fn execute_with_retry<F>(
+    client: &reqwest::Client,
+    service: Option<&ServiceState>,
+    attempts: u32,
+    make_request: F,
+) -> anyhow::Result<reqwest::Response>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    debug_assert!(attempts >= 1, "attempts must be at least 1");
+
+    let mut attempt = 0;
+    loop {
+        let is_last = attempt + 1 >= attempts;
+
+        if let Some(service) = service
+            && !service.acquire_slot().await
+        {
+            tracing::debug!(
+                service = service.profile.name.as_ref(),
+                "http request deferred: the service is rate-limited, requeueing instead of holding the slot"
+            );
+            return Err(RateLimitedError.into());
+        }
+
+        match make_request(client).send().await {
+            Ok(resp) if !is_last && is_retryable_status(resp.status()) => {
+                let delay = with_jitter(Duration::from_secs(BACKOFF_BASE_SECS * (1 << attempt)));
+                tracing::debug!(
+                    service = service.map(|s| s.profile.name.as_ref()),
+                    attempt = attempt + 1,
+                    delay_secs = delay.as_secs(),
+                    status = %resp.status(),
+                    "http request returned transient upstream status, retrying"
+                );
+                drop(resp);
+                sleep(delay).await;
+                attempt += 1;
+            }
+            Ok(resp) => return Ok(resp),
+            Err(e) if !is_last && is_transient(&e) => {
+                let delay = with_jitter(Duration::from_secs(BACKOFF_BASE_SECS * (1 << attempt)));
+                tracing::debug!(
+                    service = service.map(|s| s.profile.name.as_ref()),
+                    attempt = attempt + 1,
+                    delay_secs = delay.as_secs(),
+                    error = %e,
+                    "http request failed, retrying"
+                );
+                sleep(delay).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_trakt_rate_limit_pause_when_remaining_is_zero() {
+        let mut headers = HeaderMap::new();
+        let until = (chrono::Utc::now() + chrono::TimeDelta::milliseconds(1500)).to_rfc3339();
+        headers.insert(
+            "X-Ratelimit",
+            format!(r#"{{"remaining":0,"until":"{until}"}}"#)
+                .parse()
+                .expect("header should parse"),
+        );
+
+        let pause = parse_trakt_rate_limit_pause(&headers).expect("pause should be parsed");
+
+        assert!(pause >= Duration::from_millis(1000));
+        assert!(pause <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn prefers_longer_trakt_reset_over_retry_after() {
+        let mut headers = HeaderMap::new();
+        let until = (chrono::Utc::now() + chrono::TimeDelta::seconds(90)).to_rfc3339();
+        headers.insert(reqwest::header::RETRY_AFTER, "10".parse().unwrap());
+        headers.insert(
+            "X-Ratelimit",
+            format!(r#"{{"remaining":0,"until":"{until}"}}"#)
+                .parse()
+                .expect("header should parse"),
+        );
+
+        let pause = parse_rate_limit_pause(
+            &HttpServiceProfile::new("trakt"),
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers,
+        )
+        .expect("pause should be parsed");
+
+        assert!(pause >= Duration::from_secs(80));
+    }
+
+    #[test]
+    fn parses_discord_bucket_reset_after_when_remaining_is_zero() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-RateLimit-Remaining", "0".parse().unwrap());
+        headers.insert("X-RateLimit-Reset-After", "1.25".parse().unwrap());
+
+        let pause = parse_rate_limit_pause(
+            &super::super::profiles::DISCORD_WEBHOOK,
+            StatusCode::OK,
+            &headers,
+        )
+        .expect("pause should be parsed");
+
+        assert!(pause >= Duration::from_millis(1200));
+        assert!(pause <= Duration::from_millis(1300));
+    }
+}
