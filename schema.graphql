@@ -931,7 +931,11 @@ type MutationRoot {
 		"""
 		Override an active blacklist entry for this stream             (unblacklists it first). Without this, picking a blacklisted             stream is rejected with the blacklist reason instead of             silently doing nothing.
 		"""
-		force: Boolean
+		force: Boolean,
+		"""
+		manual (default) | background: background automation (upgrade/link-rot/migration) is quota-budgeted despite being a chosen stream.
+		"""
+		downloadClass: String
 	): String!
 	"""
 	Re-acquire a usenet title whose release is broken (missing data) or was

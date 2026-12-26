@@ -401,12 +401,17 @@ pub async fn parse_results(id: i64, job: &ParseScrapeResultsJob, queue: &JobQueu
         // `push_download_from_best_stream` both checks for and enqueues a
         // candidate, so a `true` here means one exists and a download attempt
         // is now in flight — don't count that as a failure.
-        if queue.push_download_from_best_stream(id).await {
+        let download_queued = queue.push_download_from_best_stream(id).await;
+        if download_queued {
             tracing::info!(
                 id,
                 title = %item_title,
                 "parse: no new streams, but a usable candidate already exists — attempting download instead of recording a failure"
             );
+            // Season-pack-first gate: do NOT emit NoNewStreams while a pack
+            // download is queued, or orchestrator fans out every episode
+            // racing the pack (Dec 23 storm shape).
+            return;
         } else {
             tracing::info!(
                 id,

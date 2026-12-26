@@ -91,6 +91,7 @@ pub async fn run_rank_streams(id: i64, job: &RankStreamsJob, queue: &JobQueue) {
         preferred_info_hash: preferred,
         preferred_profile_name: job.preferred_profile_name.clone(),
         rate_limit_retries: 0,
+        background: job.background,
     };
     queue.push_download(download_job).await;
 }
@@ -193,7 +194,7 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
     // Quota budgeter (Phase 2): automatic walks defer quota-tight stores
     // (Premiumize >=92% fair-use, or any blocked store) so the reserve
     // tail stays for manual picks/playback. Manual picks bypass.
-    if job.preferred_info_hash.is_none() {
+    if job.preferred_info_hash.is_none() || job.background {
         let infos = quota_snapshot(queue).await;
         plugin_providers.retain(|(_, provider)| {
             let Some(store) = provider else { return true };
@@ -628,6 +629,13 @@ async fn run_preferred_stream(
         return DownloadWalkOutcome::Finished;
     };
 
+    // Unified gate hard bans apply to manual picks too (AI/HFR/English).
+    if let Some(parsed) = stream.parsed_data.as_ref().and_then(|v| serde_json::from_value::<riven_rank::ParsedData>(v.clone()).ok()) {
+        if let Err(reject) = gate::gate(&parsed, item.season_number, item.episode_number) {
+            queue.notify(RivenEvent::MediaItemDownloadError { id, title: item.title.clone(), item_type: item.item_type, error: format!("selected stream rejected by identity/quality gate: {}", reject.as_str()), tmdb_id: item.tmdb_id.clone(), tvdb_id: notification_tvdb_id(item, hierarchy) }).await;
+            return DownloadWalkOutcome::Finished;
+        }
+    }
     let attempt_unknown = queue
         .attempt_unknown_downloads
         .load(std::sync::atomic::Ordering::SeqCst);

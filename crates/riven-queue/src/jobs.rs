@@ -170,6 +170,10 @@ pub struct DownloadJob {
     /// field existed deserializable.
     #[serde(default)]
     pub rate_limit_retries: u32,
+    /// Background automation (upgrade/link-rot/migration) via
+    /// downloadDiscoveredStream: quota budgeter applies despite manual pick.
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +184,8 @@ pub struct RankStreamsJob {
     /// See `DownloadJob::preferred_profile_name`.
     #[serde(default)]
     pub preferred_profile_name: Option<String>,
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

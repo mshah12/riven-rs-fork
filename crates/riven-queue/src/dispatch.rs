@@ -223,6 +223,7 @@ impl JobQueue {
             id,
             preferred_info_hash: None,
             preferred_profile_name: None,
+            background: false,
         })
         .await;
         true

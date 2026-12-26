@@ -83,6 +83,8 @@ impl StreamsMutations {
             desc = "Override an active blacklist entry for this stream             (unblacklists it first). Without this, picking a blacklisted             stream is rejected with the blacklist reason instead of             silently doing nothing."
         )]
         force: Option<bool>,
+        #[graphql(desc = "manual (default) | background: background automation (upgrade/link-rot/migration) is quota-budgeted despite being a chosen stream.")]
+        download_class: Option<String>,
     ) -> Result<String> {
         require(ctx, Capability::ScrapeItems)?;
         let registry = ctx.data::<Arc<PluginRegistry>>()?;
@@ -163,6 +165,7 @@ impl StreamsMutations {
                 id: target.id,
                 preferred_info_hash: Some(info_hash),
                 preferred_profile_name: profile_name,
+                background: download_class.as_deref() == Some("background"),
             })
             .await;
 
