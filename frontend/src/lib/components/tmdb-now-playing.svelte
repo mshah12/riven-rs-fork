@@ -1,0 +1,424 @@
+<script lang="ts">
+    import * as Carousel from "#lib/components/ui/carousel/index.js";
+    import { fly } from "svelte/transition";
+    import { cubicOut } from "svelte/easing";
+    import type { CarouselAPI } from "#lib/components/ui/carousel/context.js";
+    import type { TmdbListItem } from "#lib/gql/schema.js";
+    import { gqlClient } from "#lib/graphql-client.js";
+    import { getSeasonAndYear } from "#lib/utils/date.js";
+    import { Button } from "#lib/components/ui/button/index.js";
+    import { Skeleton } from "#lib/components/ui/skeleton/index.js";
+    import { getRatings } from "#lib/stores/ratings.js";
+    import { ChevronLeft, ChevronRight, Star } from "@lucide/svelte";
+
+    interface Props {
+        data?: TmdbListItem[];
+        alignment?: "left" | "center" | "right";
+        heightClass?: string;
+    }
+
+    let {
+        data = [],
+        alignment = "left",
+        heightClass = "h-[350px] md:h-[420px]"
+    }: Props = $props();
+
+    let api = $state.raw<CarouselAPI>();
+    let currentIndex = $state(0);
+    let logos = $state<Record<number, string | null>>({});
+    let ratings = $state<
+        Record<
+            number,
+            { scores?: Array<{ name: string; image?: string; score: string; url: string }> }
+        >
+    >({});
+    let certifications = $state<Record<number, string | null>>({});
+
+    // Embla calls this once on init; its listeners are torn down with the carousel.
+    function setApi(emblaApi: CarouselAPI | undefined) {
+        api = emblaApi;
+        if (!emblaApi) return;
+        currentIndex = emblaApi.selectedScrollSnap();
+        emblaApi.on("select", () => {
+            currentIndex = emblaApi.selectedScrollSnap();
+        });
+    }
+
+    // Autoplay: advance 5s after every slide change (restarts on manual navigation,
+    // in step with the 5s progress animation).
+    $effect(() => {
+        if (!api) return;
+        void currentIndex;
+        const timer = setTimeout(() => api?.scrollNext(), 5000);
+        return () => clearTimeout(timer);
+    });
+
+    async function loadItemData(item: TmdbListItem) {
+        // Fetch Ratings (independent of logo)
+        if (ratings[item.id] === undefined) {
+            const mediaType = item.mediaType === "tv" ? "tv" : "movie";
+            getRatings(item.id, mediaType)
+                .then((data) => {
+                    ratings[item.id] = data;
+                })
+                .catch(() => {
+                    ratings[item.id] = { scores: [] };
+                });
+        }
+
+        // Fetch Logo & Certification
+        if (logos[item.id] !== undefined) return;
+
+        const mediaType = item.mediaType === "tv" ? "tv" : "movie";
+        try {
+            const result = await gqlClient<{
+                tmdbLogoAndCert: { logo: string | null; certification: string | null };
+            }>(
+                `query TmdbLogoAndCert($type: String!, $id: Int!) {
+                    tmdbLogoAndCert(type: $type, id: $id) { logo certification }
+                }`,
+                { type: mediaType, id: item.id }
+            );
+            const data = result.tmdbLogoAndCert;
+
+            // Set certification if available
+            if (data.certification) {
+                certifications[item.id] = data.certification;
+            } else {
+                certifications[item.id] = null;
+            }
+
+            if (data.logo) {
+                const img = new Image();
+                img.src = data.logo;
+                img.onload = () => {
+                    logos[item.id] = data.logo;
+                };
+                img.onerror = () => {
+                    logos[item.id] = null;
+                };
+            } else {
+                logos[item.id] = null;
+            }
+        } catch (e) {
+            console.error("Failed to fetch logo/cert", e);
+            logos[item.id] = null;
+        }
+    }
+
+    $effect(() => {
+        if (!data || data.length === 0) return;
+
+        // 1. Load current item immediately
+        const currentItem = data[currentIndex];
+        if (currentItem) loadItemData(currentItem);
+
+        // 2. Load next/prev items (priority)
+        const nextIndex = (currentIndex + 1) % data.length;
+        const prevIndex = (currentIndex - 1 + data.length) % data.length;
+        if (data[nextIndex]) loadItemData(data[nextIndex]);
+        if (data[prevIndex]) loadItemData(data[prevIndex]);
+
+        // 3. Load the rest in background with a slight delay/idle check
+        // Using a simple timeout to defer non-critical fetches
+        const timer = setTimeout(() => {
+            data.forEach((item, index) => {
+                if (
+                    index !== currentIndex &&
+                    index !== nextIndex &&
+                    index !== prevIndex &&
+                    logos[item.id] === undefined
+                ) {
+                    loadItemData(item);
+                }
+            });
+        }, 1000);
+
+        return () => clearTimeout(timer);
+    });
+
+    const alignmentClasses = {
+        container: { left: "items-start text-left", center: "items-center text-center", right: "items-end text-right" },
+        flex: { left: "justify-start", center: "justify-center", right: "justify-end" }
+    };
+</script>
+
+{#if Array.isArray(data) && data.length > 0}
+    <section class="border-border/50 relative overflow-hidden rounded-2xl border shadow-2xl">
+        <Carousel.Root
+            {setApi}
+            opts={{ loop: true }}
+            class="relative"
+            aria-label="Now playing movies carousel">
+            <Carousel.Content>
+                {#each data as item, index (item.id)}
+                    {const isTV = $derived(item.mediaType === "tv")}
+                    {const mediaType = $derived(isTV ? "tv" : "movie")}
+                    {const displayTitle = $derived(item.title || "Untitled")}
+                    <Carousel.Item class="relative w-full {heightClass}">
+                        <!-- Backdrop Image -->
+                        <img
+                            src={item.backdropPath}
+                            alt={displayTitle}
+                            class="h-full w-full object-cover object-top select-none"
+                            loading="lazy" />
+
+                        <!-- Gradient Overlay with dramatic landscape-card style mask -->
+                        <div
+                            class="bg-background pointer-events-none absolute top-0 right-0 bottom-0 left-0"
+                            style="-webkit-mask-image: radial-gradient(120% 160% at 0% 100%, black 0%, transparent 70%), linear-gradient(to bottom, transparent 10%, black 100%); mask-image: radial-gradient(120% 160% at 0% 100%, black 0%, transparent 70%), linear-gradient(to bottom, transparent 10%, black 100%);">
+                        </div>
+
+                        <!-- Text Content with Netflix-style reveal -->
+                        {#key currentIndex === index ? currentIndex : -1}
+                            <div
+                                class="absolute top-0 right-0 bottom-0 left-0 z-10 flex flex-col justify-end px-8 pt-2 pb-24 md:px-32 md:pt-8 md:pb-16 lg:right-0 lg:left-0 {alignmentClasses.container[alignment]}">
+                                <div
+                                    class="flex w-full max-w-3xl flex-col {alignment === 'right'
+                                        ? 'items-end'
+                                        : alignment === 'center'
+                                          ? 'items-center'
+                                          : 'items-start'}">
+                                    <!-- Title / Logo -->
+                                    <div
+                                        class="mb-4 flex h-24 items-end {alignmentClasses.flex[alignment]}">
+                                        {#if logos[item.id]}
+                                            <img
+                                                src={logos[item.id]}
+                                                alt={displayTitle}
+                                                in:fly={{
+                                                    y: 20,
+                                                    duration: 1000,
+                                                    delay: 100,
+                                                    easing: cubicOut
+                                                }}
+                                                class="max-h-full max-w-[80%] object-contain drop-shadow-2xl {alignment ===
+                                                'right'
+                                                    ? 'object-bottom-right'
+                                                    : alignment === 'center'
+                                                      ? 'object-bottom'
+                                                      : 'object-bottom-left'}" />
+                                        {:else}
+                                            <h1
+                                                in:fly={{
+                                                    y: 20,
+                                                    duration: 1000,
+                                                    delay: 100,
+                                                    easing: cubicOut
+                                                }}
+                                                class="line-clamp-2 text-3xl font-black tracking-tighter drop-shadow-2xl md:text-5xl md:leading-[1.1] lg:text-6xl">
+                                                {displayTitle}
+                                            </h1>
+                                        {/if}
+                                    </div>
+
+                                    <!-- Metadata Row -->
+                                    <div
+                                        in:fly={{
+                                            y: 20,
+                                            duration: 1000,
+                                            delay: 200,
+                                            easing: cubicOut
+                                        }}
+                                        class="mt-2 flex flex-wrap items-center gap-4 text-xs font-medium text-white md:mt-4 md:text-sm {alignmentClasses.flex[alignment]}">
+                                        <span
+                                            class="flex items-center justify-center rounded-md border border-white/20 bg-white/10 px-2 py-1 text-[10px] leading-none font-bold tracking-wider uppercase backdrop-blur-md md:text-xs">
+                                            {isTV ? "Series" : "Movie"}
+                                        </span>
+                                        {#if certifications[item.id]}
+                                            <span class="text-white/40">|</span>
+                                            <span
+                                                class="flex items-center justify-center rounded-sm border border-white/40 px-1.5 py-1 text-[10px] leading-none font-bold tracking-wider uppercase md:text-xs">
+                                                {certifications[item.id]}
+                                            </span>
+                                        {/if}
+                                        <span class="text-white/40">|</span>
+                                        <span class="text-white drop-shadow-md"
+                                            >{getSeasonAndYear(
+                                                item.releaseDate || item.firstAirDate || ""
+                                            )}</span>
+                                        {#if item.originalLanguage}
+                                            <span class="text-white/40">|</span>
+                                            <span class="text-white uppercase drop-shadow-md"
+                                                >{item.originalLanguage}</span>
+                                        {/if}
+                                        {#if ratings[item.id]?.scores?.length}
+                                            <div class="ml-2 flex items-center gap-4">
+                                                {#each ratings[item.id].scores as score (score.name)}
+                                                    <a
+                                                        href={score.url}
+                                                        target="_blank"
+                                                        rel="external noopener noreferrer"
+                                                        class="flex items-center gap-1.5 transition-opacity hover:opacity-80"
+                                                        title={score.name}>
+                                                        {#if score.image}
+                                                            <img
+                                                                src="/rating-logos/{score.image}"
+                                                                alt={score.name}
+                                                                class="h-4 w-auto object-contain" />
+                                                        {/if}
+                                                        <span
+                                                            class="text-xs font-bold text-white drop-shadow-md"
+                                                            >{score.score}</span>
+                                                    </a>
+                                                {/each}
+                                            </div>
+                                        {:else if item.voteAverage}
+                                            <span class="text-white/40">|</span>
+                                            <span
+                                                class="flex items-center font-bold text-white drop-shadow-md">
+                                                <Star
+                                                    class="mr-1 h-3.5 w-3.5 fill-current text-yellow-500" />
+                                                {item.voteAverage.toFixed(1)}
+                                            </span>
+                                        {/if}
+                                    </div>
+
+                                    <!-- Overview -->
+                                    {#if item.overview}
+                                        <p
+                                            in:fly|global={{
+                                                y: 20,
+                                                duration: 1000,
+                                                delay: 300,
+                                                easing: cubicOut
+                                            }}
+                                            class="mt-3 line-clamp-2 max-w-xl text-xs leading-relaxed text-white/90 drop-shadow-md md:mt-4 md:text-base">
+                                            {item.overview}
+                                        </p>
+                                    {/if}
+
+                                    <!-- Genres -->
+                                    {#if item.genres?.length}
+                                        <div
+                                            in:fly|global={{
+                                                y: 20,
+                                                duration: 1000,
+                                                delay: 400,
+                                                easing: cubicOut
+                                            }}
+                                            class="mt-4 flex flex-wrap gap-2 md:mt-6 {alignmentClasses.flex[alignment]}">
+                                            {#each item.genres.slice(0, 4) as genre (genre)}
+                                                <div
+                                                    class="rounded-full border border-white/20 bg-white/10 px-3 py-1 text-xs font-medium text-white backdrop-blur-md transition-colors hover:bg-white/20">
+                                                    {genre}
+                                                </div>
+                                            {/each}
+                                        </div>
+                                    {/if}
+
+                                    <!-- Action Buttons -->
+                                    <div
+                                        in:fly={{
+                                            y: 20,
+                                            duration: 1000,
+                                            delay: 500,
+                                            easing: cubicOut
+                                        }}
+                                        class="mt-6 flex flex-wrap gap-4 md:mt-8 {alignmentClasses.flex[alignment]}">
+                                        <Button
+                                            variant="secondary"
+                                            size="lg"
+                                            href="/details/media/{item.id}/{mediaType}"
+                                            class="flex h-10 items-center justify-center rounded-md border border-white/10 bg-white/10 px-8 text-sm font-bold text-white shadow-sm backdrop-blur-md transition-all hover:scale-[1.02] hover:bg-white/20 md:h-12 md:text-base">
+                                            More Info
+                                        </Button>
+                                    </div>
+                                </div>
+                            </div>
+                        {/key}
+                    </Carousel.Item>
+                {/each}
+            </Carousel.Content>
+        </Carousel.Root>
+
+        <!-- Navigation Arrows (only align left/right correctly) -->
+        <div
+            class="pointer-events-none absolute inset-0 z-20 flex items-center justify-between px-4">
+            <button type="button"
+                class="pointer-events-auto hidden h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/70 backdrop-blur-md transition-all hover:scale-110 hover:bg-black/40 hover:text-white md:flex"
+                onclick={() => api?.scrollPrev()}
+                aria-label="Previous slide">
+                <ChevronLeft class="h-6 w-6" />
+            </button>
+            <button type="button"
+                class="pointer-events-auto hidden h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-black/20 text-white/70 backdrop-blur-md transition-all hover:scale-110 hover:bg-black/40 hover:text-white md:flex"
+                onclick={() => api?.scrollNext()}
+                aria-label="Next slide">
+                <ChevronRight class="h-6 w-6" />
+            </button>
+        </div>
+
+        <!-- Progress Indicator -->
+        <div
+            class="absolute bottom-4 left-1/2 z-20 flex max-w-[calc(100%-2rem)] -translate-x-1/2 items-center gap-4 rounded-full border border-white/10 bg-black/30 px-4 py-2 backdrop-blur-xl md:px-6 md:py-2.5">
+            <span class="font-mono text-xs font-medium whitespace-nowrap text-white/90"
+                >{currentIndex + 1} / {data.length}</span>
+
+            <!-- Desktop Segmented Progress (Hidden until Large screens) -->
+            <div class="hidden gap-1.5 lg:flex">
+                {#each data as item, i (item.id)}
+                    <button type="button"
+                        class="relative h-1 w-6 cursor-pointer overflow-hidden rounded-full transition-all duration-300 {i ===
+                        currentIndex
+                            ? 'bg-white/20'
+                            : 'bg-white/20 hover:bg-white/40'}"
+                        onclick={() => api?.scrollTo(i)}
+                        aria-label="Go to slide {i + 1}">
+                        {#if i === currentIndex}
+                            <div class="animate-progress bg-primary absolute top-0 bottom-0 left-0">
+                            </div>
+                        {/if}
+                    </button>
+                {/each}
+            </div>
+
+            <!-- Mobile/Tablet Simple Progress Bar -->
+            <div class="h-1 w-32 overflow-hidden rounded-full bg-white/20 lg:hidden">
+                <div
+                    class="bg-primary h-full transition-all duration-300 ease-out"
+                    style="width: {((currentIndex + 1) / data.length) * 100}%">
+                </div>
+            </div>
+        </div>
+    </section>
+{:else}
+    <div class="relative w-full overflow-hidden rounded-2xl {heightClass}">
+        <div class="from-background to-muted absolute inset-0 animate-pulse bg-linear-to-t"></div>
+
+        <div class="absolute inset-0 z-2 flex flex-col justify-end p-8 md:p-12">
+            <div class="w-full max-w-xl">
+                <Skeleton class="mb-3 h-12 w-3/4" />
+                <div class="flex items-center gap-3">
+                    <Skeleton class="h-5 w-16" />
+                    <Skeleton class="h-5 w-24" />
+                    <Skeleton class="h-5 w-12" />
+                </div>
+                <Skeleton class="mt-4 h-4 w-full" />
+                <Skeleton class="mt-2 h-4 w-4/5" />
+                <div class="mt-4 flex gap-2">
+                    <Skeleton class="h-7 w-20 rounded-full" />
+                    <Skeleton class="h-7 w-24 rounded-full" />
+                </div>
+                <div class="mt-6 flex gap-3">
+                    <Skeleton class="h-11 w-28" />
+                    <Skeleton class="h-11 w-32" />
+                </div>
+            </div>
+        </div>
+    </div>
+{/if}
+
+<style>
+    @keyframes progress {
+        from {
+            width: 0%;
+        }
+        to {
+            width: 100%;
+        }
+    }
+    .animate-progress {
+        animation: progress 5s linear;
+    }
+</style>

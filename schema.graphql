@@ -1,0 +1,1661 @@
+type ActivePlaybackSession {
+	server: String!
+	userName: String
+	parentTitle: String
+	itemTitle: String!
+	itemType: String
+	seasonNumber: Int
+	episodeNumber: Int
+	playbackState: PlaybackState!
+	playbackMethod: PlaybackMethod!
+	positionSeconds: Int
+	durationSeconds: Int
+	deviceName: String
+	clientName: String
+	"""
+	Artwork for the item, as a path on this riven instance — fetch it from
+	here, not from the media server.
+	"""
+	imageUrl: String
+}
+
+type AnilistListItem {
+	id: Int!
+	title: String!
+	posterPath: String
+	mediaType: String!
+	year: String!
+}
+
+type AnilistPage {
+	results: [AnilistListItem!]!
+	page: Int!
+}
+
+type AudioTrack {
+	codec: String
+	channels: Int
+	language: String
+}
+
+"""
+One cache's live figures.
+"""
+type CacheHealth {
+	"""
+	`read-ahead`, `nzb-meta`, `segment` or `segment-sizes`.
+	"""
+	name: String!
+	bytesUsed: Int!
+	bytesMax: Int!
+	entries: Int!
+	hits: Int!
+	misses: Int!
+	"""
+	Over all lookups since start, 0.0–1.0.
+	"""
+	hitRate: Float!
+}
+
+type CalendarEntry {
+	itemId: Int!
+	showTitle: String!
+	itemType: String!
+	airedAt: String
+	season: Int
+	episode: Int
+	tmdbId: String
+	tvdbId: String
+	lastState: String!
+}
+
+"""
+Something a caller may be allowed to do.
+
+One variant per *action*, following riven-ts's access-control statements
+(`item: ["request", "delete", "reset", "pause", "retry", "scrape"]`) rather
+than a single "manage the library" lump. The distinction earns its keep the
+moment you want a role that can retry a failed grab but not delete anything.
+
+riven-ts declared these in the frontend and enforced none of them — its
+GraphQL server had no auth at all. Here they gate the resolvers.
+
+[`Capability::minimum_role`] is the *only* place a threshold is written down.
+Both halves of authorisation read it: the guards that reject a mutation, and
+the `viewer` query the UI renders from. They cannot disagree, because there
+is nothing to disagree with.
+"""
+enum Capability {
+	"""
+	Ask for something to be added. The only action an ordinary user has.
+	"""
+	REQUEST_ITEMS
+	PAUSE_ITEMS
+	RETRY_ITEMS
+	RESET_ITEMS
+	"""
+	Find and choose a release: manual scrape, stream discovery, and the
+	download that commits the chosen one.
+	"""
+	SCRAPE_ITEMS
+	DELETE_ITEMS
+	"""
+	Settings, profiles, indexing and setup — riven-ts's `adminAc` statements.
+	"""
+	MANAGE_SETTINGS
+}
+
+type CastMember {
+	id: Int!
+	name: String!
+	character: String
+	profilePath: String
+	"""
+	`tmdb` or `tvdb` — which indexer this person can be looked up in.
+	"""
+	externalSource: String!
+}
+
+enum ContentRating {
+	G
+	PG
+	PG_13
+	R
+	NC_17
+	TV_Y
+	TV_Y7
+	TV_G
+	TV_PG
+	TV_14
+	TV_MA
+}
+
+"""
+Implement the DateTime<Utc> scalar
+
+The input/output is a string in RFC3339 format.
+"""
+scalar DateTime
+
+type DebridUserInfo {
+	store: String!
+	email: String
+	username: String
+	subscriptionStatus: String
+	premiumUntil: String
+	cooldownUntil: String
+	totalDownloadedBytes: Int
+	points: Int
+}
+
+type DiscoveredStream {
+	key: String!
+	title: String!
+	infoHash: String!
+	magnet: String!
+	parsedData: JSON
+	rank: Int
+	fileSizeBytes: Int
+	isCached: Boolean!
+	itemType: MediaItemType!
+	seasonNumber: Int
+	episodeNumber: Int
+}
+
+"""
+Episode with its primary filesystem entry (media file only).
+"""
+type EpisodeFull {
+	id: Int!
+	title: String!
+	fullTitle: String
+	imdbId: String
+	tvdbId: String
+	tmdbId: String
+	createdAt: DateTime!
+	updatedAt: DateTime
+	indexedAt: DateTime
+	scrapedAt: DateTime
+	scrapedTimes: Int!
+	aliases: JSON
+	network: String
+	country: String
+	language: String
+	airedAt: NaiveDate
+	year: Int
+	genres: JSON
+	rating: Float
+	contentRating: ContentRating
+	state: MediaItemState!
+	failedAttempts: Int!
+	itemType: MediaItemType!
+	isRequested: Boolean!
+	showStatus: ShowStatus
+	seasonNumber: Int
+	isSpecial: Boolean
+	parentId: Int
+	episodeNumber: Int
+	absoluteNumber: Int
+	runtime: Int
+	itemRequestId: Int
+	activeStreamId: Int
+	isAnime: Boolean!
+	networkTimezone: String
+	airedAtUtc: DateTime
+	lastScrapeAttemptAt: DateTime
+	"""
+	Absolute artwork URL. The column holds a bare path for anything indexed
+	before the plugins normalised what they wrote, so it is resolved here
+	rather than in each client.
+	"""
+	posterPath: String
+	filesystemEntry: FileSystemEntry
+	filesystemEntries: [FileSystemEntry!]!
+}
+
+"""
+Lightweight episode state used for live state subscriptions.
+"""
+type EpisodeState {
+	id: Int!
+	episodeNumber: Int
+	state: MediaItemState!
+}
+
+type EpisodeSummary {
+	id: Int!
+	name: String
+	overview: String
+	aired: String
+	runtime: Int
+	image: String
+	number: Int
+	absoluteNumber: Int
+	seasonNumber: Int
+}
+
+type ExternalId {
+	source: String!
+	id: String!
+}
+
+type FileSystemEntry {
+	id: Int!
+	fileSize: Int!
+	createdAt: DateTime!
+	updatedAt: DateTime
+	mediaItemId: Int!
+	entryType: FileSystemEntryType!
+	path: String!
+	originalFilename: String
+	plugin: String
+	provider: String
+	providerDownloadId: String
+	libraryProfiles: JSON
+	language: String
+	parentOriginalFilename: String
+	subtitleContent: String
+	fileHash: String
+	videoFileSize: Int
+	opensubtitlesId: String
+	streamId: Int
+	resolution: String
+	sourceProvider: String
+	sourceId: String
+	usenetInfoHash: String
+	usenetFileIndex: Int
+	downloadUrl: String
+	streamUrl: String
+	"""
+	The stored document, typed. A row written by an older build that is
+	missing fields still reads — every field defaults.
+	"""
+	mediaMetadata: MediaMetadata
+	"""
+	The profile this version was downloaded under, ready to display.
+	Built-in presets resolve to their label (`ultra_hd` → `Ultra HD`);
+	custom profiles keep the name the user gave them.
+	"""
+	rankingProfileName: String
+}
+
+enum FileSystemEntryType {
+	MEDIA
+	SUBTITLE
+}
+
+type Genre {
+	id: Int!
+	name: String!
+	"""
+	TVDB only.
+	"""
+	slug: String
+}
+
+type IdResolution {
+	id: String!
+	resolved: Boolean!
+}
+
+"""
+Lifetime totals for one configured indexer.
+"""
+type IndexerStats {
+	"""
+	The indexer's configured name, as it appears in the newznab settings.
+	"""
+	indexer: String!
+	"""
+	Release searches issued, counted per request (a paged search is
+	several).
+	"""
+	searchQueries: Int!
+	"""
+	Capability probes (`t=caps`) issued.
+	"""
+	capsQueries: Int!
+	"""
+	Releases taken from this indexer that ingested and were picked as the
+	item's download.
+	"""
+	successfulGrabs: Int!
+}
+
+type InstanceStatus {
+	setupCompleted: Boolean!
+	"""
+	Whether the minimum viable configuration exists to finish setup.
+	"""
+	readyToComplete: Boolean!
+	enabledValidPluginCount: Int!
+	enabledProfileCount: Int!
+	"""
+	Human-readable reasons setup can't be completed yet (empty when ready).
+	"""
+	blockers: [String!]!
+}
+
+type ItemRequest {
+	id: Int!
+	imdbId: String
+	tmdbId: String
+	tvdbId: String
+	requestType: ItemRequestType!
+	requestedBy: String
+	externalRequestId: String
+	createdAt: DateTime!
+	completedAt: DateTime
+	state: ItemRequestState!
+	seasons: JSON
+	isPartialRequest: Boolean!
+}
+
+enum ItemRequestState {
+	REQUESTED
+	"""
+	An existing request had additional seasons appended after it was
+	already completed/ongoing. Signals to the indexer that it should
+	re-process this show; the recompute pipeline will then transition it
+	back to its derived state (completed/ongoing/unreleased).
+	"""
+	REQUESTED_ADDITIONAL_SEASONS
+	COMPLETED
+	FAILED
+	ONGOING
+	UNRELEASED
+}
+
+enum ItemRequestType {
+	MOVIE
+	SHOW
+}
+
+type ItemsPage {
+	items: [MediaItemListRow!]!
+	page: Int!
+	limit: Int!
+	totalItems: Int!
+	totalPages: Int!
+}
+
+"""
+A scalar that can represent any JSON value.
+"""
+scalar JSON
+
+type LibraryStats {
+	totalMovies: Int!
+	totalShows: Int!
+	totalSeasons: Int!
+	totalEpisodes: Int!
+	totalItems: Int!
+	incompleteItems: Int!
+	completionRate: Float!
+	completed: Int!
+	scraped: Int!
+	indexed: Int!
+	failed: Int!
+	paused: Int!
+	ongoing: Int!
+	partiallyCompleted: Int!
+	unreleased: Int!
+}
+
+type LogEntry {
+	timestamp: String
+	level: String
+	message: String
+	target: String
+	"""
+	The line's structured fields (media item id, title, info hash, error,
+	…) as a JSON object, with `message` removed since it is exposed above.
+	Without these a log line reads as a sentence with no subject — "no
+	scraper returned any stream for this item", but which item?
+	"""
+	fields: String
+}
+
+"""
+A TMDB `/3/movie/{id}` payload (appended with `external_ids,images,
+recommendations,similar,videos,credits,release_dates`) or a TVDB
+`/series/{id}/extended` payload unwrapped from its `data` envelope.
+"""
+type MediaDetails {
+	id: Int!
+	"""
+	TMDB calls it `title`, TVDB `name`; the resolver has already replaced
+	TVDB's with the English translation, so neither needs choosing here.
+	"""
+	title: String
+	overview: String
+	budget: Int
+	revenue: Int
+	genres: [Genre!]!
+	spokenLanguages: [SpokenLanguage!]!
+	productionCompanies: [ProductionCompany!]!
+	originalLanguage: String
+	releaseDate: String
+	collection: MovieCollection
+	runtime: Int
+	"""
+	TMDB scores out of 10; TVDB's `score` is its own scale.
+	"""
+	voteAverage: Float
+	type: String!
+	status: String
+	year: Int
+	formattedRuntime: String
+	homepage: String
+	posterPath: String
+	backdropPath: String
+	logo: String
+	trailer: Trailer
+	certification: String!
+	cast: [CastMember!]!
+	crew: [CastMember!]!
+	originCountry: [String!]!
+	imdbId: String
+	"""
+	A show carries TMDB's id among its remote ids; a movie is one.
+	"""
+	tmdbId: Int
+	externalIds: [ExternalId!]!
+	seasons: [SeasonSummary!]!
+	episodes: [EpisodeSummary!]!
+	episodeCount: Int!
+	"""
+	TVDB has no recommendation feed; the fields exist so the UI reads movies
+	and shows through one shape.
+	"""
+	recommendations: [TmdbListItem!]!
+	similar: [TmdbListItem!]!
+	traktRecommendations: [TmdbListItem!]!
+}
+
+type MediaItem {
+	id: Int!
+	title: String!
+	fullTitle: String
+	imdbId: String
+	tvdbId: String
+	tmdbId: String
+	createdAt: DateTime!
+	updatedAt: DateTime
+	indexedAt: DateTime
+	scrapedAt: DateTime
+	scrapedTimes: Int!
+	aliases: JSON
+	network: String
+	country: String
+	language: String
+	airedAt: NaiveDate
+	year: Int
+	genres: JSON
+	rating: Float
+	contentRating: ContentRating
+	state: MediaItemState!
+	failedAttempts: Int!
+	itemType: MediaItemType!
+	isRequested: Boolean!
+	showStatus: ShowStatus
+	seasonNumber: Int
+	isSpecial: Boolean
+	parentId: Int
+	episodeNumber: Int
+	absoluteNumber: Int
+	runtime: Int
+	itemRequestId: Int
+	activeStreamId: Int
+	isAnime: Boolean!
+	networkTimezone: String
+	airedAtUtc: DateTime
+	lastScrapeAttemptAt: DateTime
+	"""
+	Absolute artwork URL. The column holds a bare path for anything indexed
+	before the plugins normalised what they wrote, so it is resolved here
+	rather than in each client.
+	"""
+	posterPath: String
+}
+
+"""
+Media item (movie or show) with filesystem entry and, for shows, full season/episode tree.
+"""
+type MediaItemFull {
+	id: Int!
+	title: String!
+	fullTitle: String
+	imdbId: String
+	tvdbId: String
+	tmdbId: String
+	createdAt: DateTime!
+	updatedAt: DateTime
+	indexedAt: DateTime
+	scrapedAt: DateTime
+	scrapedTimes: Int!
+	aliases: JSON
+	network: String
+	country: String
+	language: String
+	airedAt: NaiveDate
+	year: Int
+	genres: JSON
+	rating: Float
+	contentRating: ContentRating
+	state: MediaItemState!
+	failedAttempts: Int!
+	itemType: MediaItemType!
+	isRequested: Boolean!
+	showStatus: ShowStatus
+	seasonNumber: Int
+	isSpecial: Boolean
+	parentId: Int
+	episodeNumber: Int
+	absoluteNumber: Int
+	runtime: Int
+	itemRequestId: Int
+	activeStreamId: Int
+	isAnime: Boolean!
+	networkTimezone: String
+	airedAtUtc: DateTime
+	lastScrapeAttemptAt: DateTime
+	"""
+	Absolute artwork URL. The column holds a bare path for anything indexed
+	before the plugins normalised what they wrote, so it is resolved here
+	rather than in each client.
+	"""
+	posterPath: String
+	filesystemEntry: FileSystemEntry
+	filesystemEntries: [FileSystemEntry!]!
+	seasons: [SeasonFull!]!
+}
+
+type MediaItemListRow {
+	id: Int!
+	title: String!
+	fullTitle: String
+	imdbId: String
+	tvdbId: String
+	tmdbId: String
+	createdAt: DateTime!
+	updatedAt: DateTime
+	indexedAt: DateTime
+	scrapedAt: DateTime
+	scrapedTimes: Int!
+	aliases: JSON
+	network: String
+	country: String
+	language: String
+	airedAt: NaiveDate
+	year: Int
+	genres: JSON
+	rating: Float
+	contentRating: ContentRating
+	state: MediaItemState!
+	failedAttempts: Int!
+	itemType: MediaItemType!
+	isRequested: Boolean!
+	showStatus: ShowStatus
+	seasonNumber: Int
+	isSpecial: Boolean
+	parentId: Int
+	episodeNumber: Int
+	absoluteNumber: Int
+	runtime: Int
+	itemRequestId: Int
+	activeStreamId: Int
+	isAnime: Boolean!
+	networkTimezone: String
+	airedAtUtc: DateTime
+	lastScrapeAttemptAt: DateTime
+	"""
+	Absolute artwork URL. The column holds a bare path for anything indexed
+	before the plugins normalised what they wrote, so it is resolved here
+	rather than in each client.
+	"""
+	posterPath: String
+	showId: Int
+	showTitle: String
+	showTmdbId: String
+	showTvdbId: String
+	"""
+	Absolute artwork URL for the parent show, resolved the same way as the
+	row's own poster.
+	"""
+	showPosterPath: String
+}
+
+enum MediaItemState {
+	Indexed
+	Unreleased
+	Scraped
+	Ongoing
+	PartiallyCompleted
+	Completed
+	Paused
+	Failed
+}
+
+"""
+Lightweight media state tree used for live state subscriptions.
+"""
+type MediaItemStateTree {
+	id: Int!
+	state: MediaItemState!
+	imdbId: String
+	tmdbId: String
+	tvdbId: String
+	expectedFileCount: Int!
+	seasons: [SeasonState!]!
+}
+
+"""
+Minimal per-item library status: just enough to render a "Request" vs
+"current state" button on a suggested-content card without paying for a
+full season/episode tree (unlike `MediaItemStateTree`, which
+`apply_indexed_media_item`-style callers need for shows but a poster card
+never does). Returned in bulk by the `mediaItemStatusesBy*Ids` batch
+queries so a whole carousel row resolves in one round trip instead of one
+query per card.
+"""
+type MediaItemStatus {
+	id: Int!
+	state: MediaItemState!
+	tmdbId: String
+	tvdbId: String
+}
+
+enum MediaItemType {
+	MOVIE
+	SHOW
+	SEASON
+	EPISODE
+}
+
+"""
+The `media_metadata` document, derived from a release filename by
+`riven_rank::derive_media_metadata` and stored as JSON on the entry.
+
+It is typed here rather than handed over as a `JSON` scalar because both
+clients used to re-parse the blob — the Swift app in `FileDetailsView` and
+the web frontend in `lib/types/riven.ts` — each maintaining its own copy of
+a shape only this repo defines.
+"""
+type MediaMetadata {
+	filename: String
+	originalFilename: String
+	parsedTitle: String
+	year: Int
+	video: VideoMetadata
+	audioTracks: [AudioTrack!]!
+	subtitleTracks: [SubtitleTrack!]!
+	qualitySource: String
+	containerFormat: [String!]!
+	bitrate: Int
+	duration: Float
+	isRemux: Boolean!
+	isProper: Boolean!
+	isRepack: Boolean!
+	"""
+	`parsed` when derived from the filename; set by whoever wrote the row.
+	"""
+	dataSource: String
+}
+
+"""
+The franchise a movie belongs to, when TMDB says it belongs to one.
+"""
+type MovieCollection {
+	id: Int!
+	name: String!
+	posterPath: String
+	backdropPath: String
+}
+
+"""
+Input for requesting a movie to be tracked.
+"""
+input MovieRequestInput {
+	"""
+	Title used as a placeholder until indexing fills in the canonical name.
+	"""
+	title: String!
+	imdbId: String
+	tmdbId: String
+	"""
+	Identifier of the external system (e.g. Seerr) that originated this request.
+	"""
+	requestedBy: String
+	"""
+	External request ID for correlation with the originating content service.
+	"""
+	externalRequestId: String
+}
+
+type MutationRoot {
+	"""
+	Request a movie to be tracked and indexed.
+	
+	Returns a structured response. If an identical request already exists
+	the mutation succeeds without error but the `statusText` is `CONFLICT`
+	and `item` is `null`.
+	"""
+	requestMovie(input: MovieRequestInput!): RequestItemMutationResponse!
+	"""
+	Request a show (and optionally specific seasons) to be tracked and indexed.
+	
+	If the show was already requested but new seasons are included the request
+	is updated and `statusText` is `OK`. If nothing has changed `statusText`
+	is `CONFLICT` and `item` is `null`.
+	"""
+	requestShow(input: ShowRequestInput!): RequestItemMutationResponse!
+	"""
+	Bulk-request movies and shows in a single call.
+	
+	Items are deduplicated by their primary external ID (TMDB for movies,
+	TVDB for shows, with IMDB as fallback) so duplicate entries from a
+	single content-service payload are collapsed before processing.
+	
+	Returns the count of unique items processed and separate lists of newly
+	created vs updated item requests. Conflicts (already-requested items
+	with no change) are silently skipped.
+	"""
+	requestItems(movies: [MovieRequestInput!]!, shows: [ShowRequestInput!]!): RequestItemsResult!
+	"""
+	Save a custom profile. If `id` is provided the existing profile is
+	updated; otherwise a new one is created. Built-in profiles cannot be
+	modified through this mutation — use `setProfileEnabled` instead.
+	"""
+	saveCustomProfile(id: Int, name: String!, settings: JSON!, enabled: Boolean): JSON!
+	"""
+	Delete a custom ranking profile by ID. Built-in profiles cannot be deleted.
+	"""
+	deleteCustomProfile(id: Int!): Boolean!
+	"""
+	Enable or disable a ranking profile (built-in or custom) by name.
+	Enabled profiles are used for multi-version scraping and downloading.
+	"""
+	setProfileEnabled(name: String!, enabled: Boolean!): Boolean!
+	"""
+	Update settings for any profile (built-in or custom) by name.
+	For built-in profiles these are stored as overrides that get merged on
+	top of the Rust defaults at load time.
+	"""
+	updateProfileSettings(name: String!, settings: JSON!): Boolean!
+	"""
+	Mark the instance-wide first-run setup flow as completed.
+	"""
+	completeInitialSetup: Boolean!
+	"""
+	The single write entry point for settings: the "general" section or any
+	plugin (by name). Persists the section's values, reconciles its side
+	effects (general → logging/downloader/VFS; plugin → revalidate), and
+	returns the updated section so the UI gets fresh enabled/valid state.
+	"""
+	updateSettings(section: String!, values: JSON!): SettingsSection!
+	"""
+	Delete a specific filesystem entry (a single downloaded version) by its ID.
+	Returns true if the entry was found and deleted. The DB trigger on
+	`filesystem_entries` recomputes the owning item's state automatically.
+	"""
+	deleteFilesystemEntry(id: Int!): Boolean!
+	"""
+	Reject a downloaded file: permanently blacklist the release behind it
+	and remove its tracked entry, then clear the owning item's retry
+	backoff so a replacement is searched for on the next scheduler pass.
+	Use when a download turned out wrong — mismatched title, bad quality,
+	wrong language, etc.
+	"""
+	blacklistFilesystemEntry(id: Int!): Boolean!
+	resetLibrary: Int!
+	"""
+	Reset items to Indexed state and clear failed_attempts.
+	"""
+	resetItems(ids: [Int!]!): Int!
+	"""
+	Clear failed_attempts for items so they will be retried.
+	"""
+	retryItems(ids: [Int!]!): Int!
+	"""
+	Remove items by ID.
+	"""
+	removeItems(ids: [Int!]!): Int!
+	"""
+	Pause items.
+	"""
+	pauseItems(ids: [Int!]!): Int!
+	"""
+	Unpause items (derives next state from current facts).
+	"""
+	unpauseItems(ids: [Int!]!): Int!
+	"""
+	Discover stream candidates without creating or mutating media items.
+	"""
+	discoverStreams(itemType: MediaItemType!, title: String!, imdbId: String, tmdbId: String, tvdbId: String, seasons: [Int!], episodeNumber: Int, cachedOnly: Boolean): [DiscoveredStream!]!
+	"""
+	Create or prepare the real target item only after the user picks a specific stream.
+	
+	For TV, the stream is matched against its parsed seasons (or the
+	caller-supplied `seasons` / `season_number`). A single-season pack links
+	to that season; a multi-season pack links to the **show** so the download
+	flow can fill every season it contains.
+	"""
+	downloadDiscoveredStream(		itemType: MediaItemType!,		title: String!,		imdbId: String,		tmdbId: String,		tvdbId: String,		seasonNumber: Int,		episodeNumber: Int,		seasons: [Int!],		infoHash: String!,		magnet: String!,		parsedData: JSON,		rank: Int,
+		"""
+		Which ranking profile (e.g. "hd", "ultra_hd") this manually chosen stream should be attributed to. When set, the resulting file gets a profile-tagged path so it coexists alongside other profiles' files instead of overwriting whichever file already occupies the item's default path.
+		"""
+		profileName: String
+	): String!
+	"""
+	Re-acquire a usenet title whose release is broken (missing data) or was
+	never ingested. The item is "completed" only because it still has a
+	media filesystem entry, so reset alone bounces back to completed; we
+	delete that entry to genuinely un-complete it, then re-process. The
+	re-scrape's ingest availability probe skips any incomplete release, so a
+	complete one is picked.
+	"""
+	regrabUsenetTitle(mediaItemId: Int!): String!
+	"""
+	Re-run the availability scan for one usenet file now and persist the
+	result. Returns the new status (`healthy` / `unhealthy` / `not_media` /
+	`not_ingested` / `unknown`).
+	"""
+	rescanUsenetHealth(infoHash: String!, fileIndex: Int!): String!
+	"""
+	Accepts Seerr's webhook payload (wrapped in a GraphQL envelope by the
+	JSON payload template `validate_webhook_settings` configures on Seerr)
+	and either acknowledges a `TEST_NOTIFICATION` ping or upserts the
+	requested movie/show directly into the library, mirroring what the
+	periodic content-service flow would have produced for the same
+	request — so users don't have to wait for the next poll cycle.
+	"""
+	seerrHandleWebhook(payload: JSON!): Boolean!
+}
+
+"""
+Shared status enum returned by all structured mutation responses.
+"""
+enum MutationStatusText {
+	OK
+	CREATED
+	BAD_REQUEST
+	NOT_FOUND
+	CONFLICT
+	INTERNAL_SERVER_ERROR
+}
+
+"""
+ISO 8601 calendar date without timezone.
+Format: %Y-%m-%d
+
+# Examples
+
+* `1994-11-13`
+* `2000-02-24`
+"""
+scalar NaiveDate
+
+"""
+Live health of one configured NNTP provider.
+"""
+type NntpProviderHealth {
+	host: String!
+	port: Int!
+	"""
+	Lower = preferred. Primaries are tried before backups.
+	"""
+	priority: Int!
+	isBackup: Boolean!
+	"""
+	Connection ceiling (`max_connections`).
+	"""
+	maxConnections: Int!
+	"""
+	Open sockets right now (idle + in-flight).
+	"""
+	openConnections: Int!
+	"""
+	Open sockets sitting idle in the pool.
+	"""
+	idleConnections: Int!
+	"""
+	Open sockets currently servicing a fetch.
+	"""
+	activeConnections: Int!
+	"""
+	Provider is being tried after healthier ones because it keeps
+	answering 430 for articles others can serve.
+	"""
+	demoted: Boolean!
+	"""
+	Consecutive "no such article" answers since the last success.
+	"""
+	consecutiveNotFound: Int!
+}
+
+type PersonCredit {
+	id: Int!
+	title: String!
+	originalTitle: String!
+	character: String
+	job: String
+	department: String
+	posterPath: String
+	backdropPath: String
+	releaseDate: String
+	mediaType: String!
+	voteAverage: Float
+	voteCount: Int
+	popularity: Float
+	year: Int
+	indexer: String!
+}
+
+type PersonDetails {
+	id: Int!
+	indexer: String!
+	name: String!
+	biography: String
+	birthday: String
+	deathday: String
+	placeOfBirth: String
+	profilePath: String
+	knownForDepartment: String
+	gender: String
+	homepage: String
+	imdbId: String
+	"""
+	Surfaced beside `externalIds` so the UI can link to TMDB without
+	searching the list for it.
+	"""
+	tmdbId: Int
+	tvdbUrl: String
+	externalIds: [ExternalId!]!
+	alsoKnownAs: [String!]!
+	castCredits: [PersonCredit!]!
+	crewCredits: [PersonCredit!]!
+}
+
+enum PlaybackMethod {
+	DIRECT_PLAY
+	DIRECT_STREAM
+	TRANSCODE
+	UNKNOWN
+}
+
+enum PlaybackState {
+	PLAYING
+	PAUSED
+	BUFFERING
+	IDLE
+	UNKNOWN
+}
+
+type ProductionCompany {
+	id: Int!
+	name: String!
+	logoPath: String
+	originCountry: String
+}
+
+type QueryRoot {
+	viewer: Viewer!
+	mediaItemFullByTmdb(tmdbId: String!): MediaItemFull
+	mediaItemFullByTvdb(tvdbId: String!): MediaItemFull
+	mediaItemStateByTmdb(tmdbId: String!): MediaItemStateTree
+	mediaItemStateByTvdb(tvdbId: String!): MediaItemStateTree
+	"""
+	Bulk library-status lookup for a set of TMDB ids: one round trip for
+	a whole suggested-content carousel row instead of one query per card.
+	Ids not found in the library are simply absent from the result — the
+	caller treats "no matching entry" as "not yet requested".
+	"""
+	mediaItemStatusesByTmdbIds(tmdbIds: [String!]!): [MediaItemStatus!]!
+	"""
+	Bulk library-status lookup for a set of TVDB ids — the show-side
+	counterpart to `mediaItemStatusesByTmdbIds`, same batching rationale.
+	"""
+	mediaItemStatusesByTvdbIds(tvdbIds: [String!]!): [MediaItemStatus!]!
+	items(page: Int, limit: Int, sort: String, types: [MediaItemType!], search: String, states: [MediaItemState!]): ItemsPage!
+	"""
+	Return all quality profiles as an ordered array of
+	`{ id, label, description, settings }` objects.
+	The `settings` field reflects the *effective* settings (base preset merged
+	with any user overrides stored in the database), so the UI always shows
+	the values that will actually be used at runtime.
+	"""
+	qualityProfiles: JSON!
+	rankSettingsSchema: JSON!
+	defaultRankProfile: JSON!
+	"""
+	Return all ranking profiles (built-in + custom) with their enabled status.
+	"""
+	customProfiles: JSON!
+	"""
+	Return instance-level status flags used by frontend bootstrap flows.
+	Owns the setup-readiness rule so the UI never has to recompute it.
+	"""
+	instanceStatus: InstanceStatus!
+	"""
+	Ordered setup sections that plugins are grouped under (by `PluginInfo.category`).
+	This is the single source of truth for setup-step grouping, labels, and order.
+	"""
+	setupGroups: [SetupGroup!]!
+	"""
+	Every configurable settings surface — the instance-wide "general"
+	section plus one section per plugin — each with the schema to render it
+	and its typed values. This is the single read the settings/setup UIs use.
+	"""
+	settingsSections: [SettingsSection!]!
+	"""
+	Everything the movie detail page renders, in one shape shared with
+	`showDetails`.
+	"""
+	movieDetails(id: Int!): MediaDetails!
+	"""
+	A cast/crew member or a company, both rendered through one shape.
+	"""
+	personDetails(id: Int!, indexer: String): PersonDetails!
+	companyDetails(id: Int!): PersonDetails!
+	tmdbCollectionDetails(id: Int!): TmdbCollectionDetails!
+	tmdbCategory(type: String!, category: String!, page: Int): TmdbPage!
+	searchTmdb(type: String!, params: JSON, searchMode: String): TmdbPage!
+	tmdbLogoAndCert(type: String!, id: Int!): TmdbLogoAndCert!
+	trendingTmdb(type: String!, timeWindow: String!, page: Int): TmdbPage!
+	trendingAnilist(page: Int, perPage: Int): AnilistPage!
+	resolveExternalId(from: String!, to: String!, id: String!, mediaType: String): IdResolution!
+	ratings(indexer: String!, id: String!, mediaType: String): RatingsResponse!
+	traktRecommendations(id: String!, idType: String!, mediaType: String!): [TmdbListItem!]!
+	"""
+	Everything the show detail page renders, in one shape shared with
+	`movieDetails`. `id` is a TVDB series id; `tmdbId` is only used to ask
+	Trakt for related titles when the page was reached from a TMDB id.
+	"""
+	showDetails(id: Int!, tmdbId: String): MediaDetails!
+	logs(limit: Int, level: String): [LogEntry!]!
+	"""
+	Per-provider NNTP health (connections + demotion state). Empty when
+	usenet isn't configured.
+	"""
+	nntpProviders: [NntpProviderHealth!]!
+	"""
+	Per-title usenet health from the background availability scanner.
+	Ordered worst-first (unhealthy or not media, then most missing segments).
+	"""
+	usenetTitleHealth: [UsenetTitleHealth!]!
+	"""
+	Title-health counts grouped by status. The `WHERE EXISTS` filter must
+	mirror `usenet_title_health` so the summary matches the listed rows.
+	"""
+	usenetTitleHealthSummary: UsenetTitleHealthSummary!
+	"""
+	Per-provider download traffic — lifetime totals + a daily series for
+	the usage-trend chart.
+	"""
+	usenetTraffic: UsenetTraffic!
+	"""
+	Cache + fetch metrics for the in-process usenet streaming engine.
+	"""
+	usenetStreamingHealth: UsenetStreamingHealth!
+	"""
+	Query and grab totals per indexer, busiest first. Counters are flushed
+	from memory once a minute, so the newest activity can lag by that much.
+	"""
+	indexerStats: [IndexerStats!]!
+	stats: LibraryStats!
+	"""
+	Get completed-item activity counts grouped by date (past year).
+	Returns a JSON object mapping ISO date strings (YYYY-MM-DD) to counts.
+	"""
+	activity: JSON!
+	"""
+	Count of movies and shows per release year.
+	"""
+	yearReleases: [YearRelease!]!
+	"""
+	Get debrid account information for all configured stores.
+	"""
+	debridAccountInfo: [DebridUserInfo!]!
+	"""
+	Get active playback sessions from configured media-server plugins.
+	"""
+	activePlaybackSessions: [ActivePlaybackSession!]!
+	"""
+	Get upcoming unreleased items (calendar feed), with show title resolved in a single query.
+	"""
+	calendar(limit: Int): [CalendarEntry!]!
+}
+
+type RatingScore {
+	name: String!
+	image: String
+	score: String!
+	url: String
+}
+
+type RatingsResponse {
+	scores: [RatingScore!]!
+	tmdbId: Int
+	anilistId: Int
+	mediaType: String
+	imdbId: String
+}
+
+"""
+Structured response returned by `requestMovie` and `requestShow`.
+"""
+type RequestItemMutationResponse {
+	success: Boolean!
+	message: String!
+	statusText: MutationStatusText!
+	errorCode: RequestItemMutationResponseErrorCode
+	"""
+	The item request that was created or updated; `null` on conflict.
+	"""
+	item: ItemRequest
+}
+
+enum RequestItemMutationResponseErrorCode {
+	CONFLICT
+	UNEXPECTED_ERROR
+}
+
+"""
+Returned by `requestItems` — a summary of a bulk upsert operation.
+"""
+type RequestItemsResult {
+	"""
+	Total number of unique items processed after deduplication.
+	"""
+	count: Int!
+	"""
+	Newly created item requests.
+	"""
+	newItems: [ItemRequest!]!
+	"""
+	Item requests that were updated (e.g. new seasons added to an existing show request).
+	"""
+	updatedItems: [ItemRequest!]!
+}
+
+type RivenNotification {
+	eventType: String!
+	title: String
+	fullTitle: String
+	itemType: String
+	year: Int
+	imdbId: String
+	tmdbId: String
+	tvdbId: String
+	durationSeconds: Float
+	id: Int
+	streamCount: Int
+	count: Int
+	newItems: Int
+	error: String
+}
+
+"""
+Season with its episodes and their file info.
+"""
+type SeasonFull {
+	id: Int!
+	title: String!
+	fullTitle: String
+	imdbId: String
+	tvdbId: String
+	tmdbId: String
+	createdAt: DateTime!
+	updatedAt: DateTime
+	indexedAt: DateTime
+	scrapedAt: DateTime
+	scrapedTimes: Int!
+	aliases: JSON
+	network: String
+	country: String
+	language: String
+	airedAt: NaiveDate
+	year: Int
+	genres: JSON
+	rating: Float
+	contentRating: ContentRating
+	state: MediaItemState!
+	failedAttempts: Int!
+	itemType: MediaItemType!
+	isRequested: Boolean!
+	showStatus: ShowStatus
+	seasonNumber: Int
+	isSpecial: Boolean
+	parentId: Int
+	episodeNumber: Int
+	absoluteNumber: Int
+	runtime: Int
+	itemRequestId: Int
+	activeStreamId: Int
+	isAnime: Boolean!
+	networkTimezone: String
+	airedAtUtc: DateTime
+	lastScrapeAttemptAt: DateTime
+	"""
+	Absolute artwork URL. The column holds a bare path for anything indexed
+	before the plugins normalised what they wrote, so it is resolved here
+	rather than in each client.
+	"""
+	posterPath: String
+	episodes: [EpisodeFull!]!
+}
+
+"""
+Lightweight season state used for live state subscriptions.
+"""
+type SeasonState {
+	id: Int!
+	seasonNumber: Int
+	state: MediaItemState!
+	isRequested: Boolean!
+	expectedFileCount: Int!
+	episodes: [EpisodeState!]!
+}
+
+type SeasonSummary {
+	id: Int!
+	number: Int
+	name: String
+	image: String
+	overview: String
+	"""
+	Derived from the episode list rather than carried by TVDB.
+	"""
+	episodeCount: Int!
+	airDate: String
+}
+
+"""
+One configurable settings surface — either the instance-wide "general"
+settings or a single plugin. The frontend renders `schema` + `values`
+generically; the plugin-only fields are null for the general section.
+"""
+type SettingsSection {
+	id: String!
+	title: String!
+	"""
+	"general" | "plugin".
+	"""
+	kind: String!
+	"""
+	JSON array of SettingField descriptors for rendering the form.
+	"""
+	schema: JSON!
+	"""
+	Typed values object keyed by field key.
+	"""
+	values: JSON!
+	"""
+	Setup grouping key (plugins only; see `setupGroups`).
+	"""
+	category: String
+	enabled: Boolean
+	valid: Boolean
+	configured: Boolean
+	missingRequiredFields: [String!]!
+	version: String
+}
+
+"""
+An ordered setup section that plugins are grouped under (by `PluginInfo.category`).
+"""
+type SetupGroup {
+	id: String!
+	title: String!
+	description: String!
+}
+
+"""
+Input for requesting a show (and optionally specific seasons) to be tracked.
+"""
+input ShowRequestInput {
+	"""
+	Title used as a placeholder until indexing fills in the canonical name.
+	"""
+	title: String!
+	imdbId: String
+	tvdbId: String
+	"""
+	Season numbers to request. When omitted all non-special seasons are requested.
+	"""
+	seasons: [Int!]
+	"""
+	Identifier of the external system (e.g. Seerr) that originated this request.
+	"""
+	requestedBy: String
+	"""
+	External request ID for correlation with the originating content service.
+	"""
+	externalRequestId: String
+}
+
+enum ShowStatus {
+	CONTINUING
+	ENDED
+}
+
+type SpokenLanguage {
+	englishName: String
+	iso6391: String
+	name: String
+}
+
+type SubscriptionRoot {
+	"""
+	Stream of all UI-notable Riven events. Replaces the `/notifications/stream` SSE endpoint.
+	"""
+	notifications: RivenNotification!
+	"""
+	Stream of live log lines. Replaces the `/logs/stream` SSE endpoint.
+	Each item is a JSON string matching `{ timestamp, level, message, target }`.
+	"""
+	logLines: String!
+	"""
+	Fires when a new movie item request is created.
+	"""
+	movieRequested: ItemRequest!
+	"""
+	Fires when a new show item request is created.
+	"""
+	showRequested: ItemRequest!
+	"""
+	Fires when an existing show item request is updated (e.g. new seasons added).
+	"""
+	showRequestUpdated: ItemRequest!
+	"""
+	Fires when a show has been indexed (metadata and episode structure persisted).
+	"""
+	showIndexed: MediaItem!
+	"""
+	Fires when a media item transitions to the scraped state.
+	"""
+	itemScraped: Int!
+	"""
+	Fires when a media item transitions to the completed state.
+	"""
+	itemDownloaded: Int!
+	"""
+	Fires when a media item transitions to the failed state (scrape or download error).
+	"""
+	itemFailed: Int!
+	"""
+	Fires when one or more media items are deleted.
+	"""
+	itemsDeleted: [Int!]!
+	mediaItemStateUpdatesByTmdb(tmdbId: String!): MediaItemStateTree
+	mediaItemStateUpdatesByTvdb(tvdbId: String!): MediaItemStateTree
+}
+
+type SubtitleTrack {
+	codec: String
+	language: String
+}
+
+type TmdbCollectionDetails {
+	id: Int!
+	name: String!
+	overview: String
+	posterPath: String
+	backdropPath: String
+	parts: [TmdbCollectionPart!]!
+}
+
+type TmdbCollectionPart {
+	id: Int!
+	title: String!
+	overview: String
+	posterPath: String
+	backdropPath: String
+	releaseDate: String
+	mediaType: String!
+	year: String!
+}
+
+type TmdbListItem {
+	id: Int!
+	title: String!
+	posterPath: String
+	mediaType: String!
+	year: String!
+	voteAverage: Float
+	voteCount: Int
+	popularity: Float
+	overview: String
+	backdropPath: String
+	genreIds: [Int!]!
+	"""
+	Names for `genre_ids`, resolved against TMDB's own genre lists. Empty
+	when the lists could not be fetched — the ids are still there.
+	"""
+	genres: [String!]!
+	releaseDate: String
+	firstAirDate: String
+	originalTitle: String
+	originalLanguage: String
+	indexer: String!
+}
+
+type TmdbLogoAndCert {
+	logo: String
+	certification: String
+}
+
+type TmdbPage {
+	results: [TmdbListItem!]!
+	page: Int!
+	totalPages: Int!
+	totalResults: Int!
+}
+
+type Trailer {
+	id: String
+	name: String!
+	site: String
+	key: String
+	url: String
+}
+
+"""
+One provider's traffic on one day (for the usage-trend chart).
+"""
+type UsenetDailyTraffic {
+	"""
+	`YYYY-MM-DD`.
+	"""
+	day: String!
+	host: String!
+	bytesDownloaded: Int!
+	articlesDownloaded: Int!
+}
+
+"""
+Lifetime download total for one provider.
+"""
+type UsenetProviderTraffic {
+	host: String!
+	bytesDownloaded: Int!
+	articlesDownloaded: Int!
+}
+
+"""
+In-process streaming engine health (caches + NNTP fetch counters).
+"""
+type UsenetStreamingHealth {
+	"""
+	Largest budget first, so `read-ahead` — the cache that decides whether a
+	read reaches the network — comes before the ones behind it.
+	"""
+	caches: [CacheHealth!]!
+	"""
+	Read-ahead hit rate, flattened: the headline figure for a dashboard.
+	"""
+	cacheHitRate: Float!
+	"""
+	Successful wire fetches (cache misses that decoded cleanly).
+	"""
+	fetchesOk: Int!
+	"""
+	Fetches that exhausted retries or hit a missing article.
+	"""
+	fetchesFailed: Int!
+	"""
+	Fetch success rate over all wire fetches, 0.0–1.0.
+	"""
+	fetchSuccessRate: Float!
+	"""
+	Total decoded bytes served from the wire (poll deltas for throughput).
+	"""
+	bytesDecoded: Int!
+	"""
+	Segments being fetched + decoded right now.
+	"""
+	inFlight: Int!
+	"""
+	Segments known permanently missing on every provider.
+	"""
+	deadSegments: Int!
+	"""
+	Usenet file handles the VFS is currently serving.
+	"""
+	activeStreams: Int!
+}
+
+"""
+Health of one usenet-backed title, enriched for display.
+"""
+type UsenetTitleHealth {
+	infoHash: String!
+	fileIndex: Int!
+	mediaItemId: Int
+	"""
+	`healthy` | `unhealthy` | `not_media` | `not_ingested` | `unknown` | `checking`.
+	"""
+	status: String!
+	totalSegments: Int!
+	sampledSegments: Int!
+	missingSegments: Int!
+	errorSegments: Int!
+	"""
+	Missing segments as a percentage of those sampled.
+	"""
+	missingPct: Float!
+	"""
+	Unix seconds of the last check (null if never checked).
+	"""
+	checkedAt: Int
+	"""
+	Auto-repair attempts made so far (0 if none / not applicable).
+	"""
+	repairAttempts: Int!
+	"""
+	Unix seconds of the next scheduled auto-repair (null if none pending).
+	"""
+	nextRepairAt: Int
+	"""
+	Show/movie title for display.
+	"""
+	title: String
+	"""
+	`S05E03 · Sand Job` for episodes, year for movies.
+	"""
+	subtitle: String
+	posterPath: String
+	mediaType: String
+}
+
+"""
+Title-health counts grouped by status, for the dashboard summary line.
+"""
+type UsenetTitleHealthSummary {
+	healthy: Int!
+	unhealthy: Int!
+	"""
+	Every article present, but the bytes are not a video container.
+	"""
+	notMedia: Int!
+	notIngested: Int!
+	"""
+	Catch-all for any other status (e.g. `checking`/`unknown`).
+	"""
+	unknown: Int!
+	total: Int!
+}
+
+"""
+Download-traffic accounting across all usenet providers.
+"""
+type UsenetTraffic {
+	"""
+	Lifetime totals per provider, busiest first.
+	"""
+	providers: [UsenetProviderTraffic!]!
+	"""
+	Per-provider per-day series over the last two weeks (oldest first).
+	"""
+	daily: [UsenetDailyTraffic!]!
+	totalBytesDownloaded: Int!
+	totalArticlesDownloaded: Int!
+}
+
+"""
+Riven's privilege ladder. Ordered: every check is `role >= minimum`.
+
+Exposed to GraphQL as an enum rather than a string so the set of roles is
+part of the schema — a client cannot invent a fourth one, and adding one here
+is a visible schema change rather than a new magic string.
+"""
+enum UserRole {
+	USER
+	MANAGER
+	ADMIN
+}
+
+type VideoMetadata {
+	codec: String
+	resolutionWidth: Int
+	resolutionHeight: Int
+	bitDepth: Int
+	hdrType: String
+	frameRate: Float
+}
+
+"""
+What the caller may do, as the backend understands it.
+
+A list rather than a field per capability: adding one becomes a single edit
+here, and clients receive it without a change on their side. The frontend
+tests membership; it never derives anything from `role`.
+"""
+type Viewer {
+	role: UserRole!
+	capabilities: [Capability!]!
+}
+
+type YearRelease {
+	year: Int!
+	count: Int!
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Provides a scalar specification URL for specifying the behavior of custom scalar types.
+"""
+directive @specifiedBy(url: String!) on SCALAR
+schema {
+	query: QueryRoot
+	mutation: MutationRoot
+	subscription: SubscriptionRoot
+}

@@ -1,0 +1,181 @@
+/**
+ * Date utility functions using @internationalized/date for consistent date handling
+ */
+import {
+	CalendarDate,
+	parseDate,
+	getLocalTimeZone,
+	startOfWeek,
+	today,
+	type DateValue,
+} from "@internationalized/date";
+
+/**
+ * Parse an ISO date string to CalendarDate
+ * @param dateString ISO date string (e.g., "2024-01-20", "2024-01-20T00:00:00", or "2024-01-20 00:00:00")
+ * @returns CalendarDate or null if invalid
+ */
+export function parseISODate(
+	dateString: string | null | undefined,
+): CalendarDate | null {
+	if (!dateString) return null;
+	try {
+		// Extract just the date part - handle both "T" separator and space separator
+		// Also handle formats like "2011-10-28 00:00:00" from backend
+		const datePart = dateString.split(/[T\s]/)[0];
+		return parseDate(datePart);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Get the current date in the local timezone
+ */
+export function getToday(): CalendarDate {
+	return today(getLocalTimeZone());
+}
+
+/**
+ * Convert a DateValue to an ISO date string (YYYY-MM-DD)
+ */
+export function toISODate(date: DateValue): string {
+	return `${date.year.toString().padStart(4, "0")}-${date.month.toString().padStart(2, "0")}-${date.day.toString().padStart(2, "0")}`;
+}
+
+/**
+ * Get the year from an ISO date string
+ */
+export function getYearFromISO(
+	dateString: string | null | undefined,
+): number | null {
+	const date = parseISODate(dateString);
+	return date ? date.year : null;
+}
+
+/**
+ * Get the season and year from an ISO date string
+ */
+export function getSeasonAndYear(
+	dateString: string | null | undefined,
+): string {
+	if (!dateString) return "TBA";
+
+	const date = parseISODate(dateString);
+	if (!date) return "TBA";
+
+	const month = date.month;
+	const year = date.year;
+
+	let season: string;
+	if (month >= 3 && month <= 5) {
+		season = "Spring";
+	} else if (month >= 6 && month <= 8) {
+		season = "Summer";
+	} else if (month >= 9 && month <= 11) {
+		season = "Fall";
+	} else {
+		season = "Winter";
+	}
+
+	return `${season} ${year}`;
+}
+
+/**
+ * Format a date to a localized string
+ * @param dateString ISO date string
+ * @param locale Locale string (defaults to "en-US")
+ * @param options Intl.DateTimeFormatOptions
+ */
+export function formatDate(
+	dateString: string | null | undefined,
+	locale: string = "en-US",
+	options: Intl.DateTimeFormatOptions = {
+		year: "numeric",
+		month: "long",
+		day: "numeric",
+	},
+): string | null {
+	if (!dateString) return null;
+
+	const date = parseISODate(dateString);
+	if (!date) return null;
+
+	// Convert CalendarDate to a native Date for formatting
+	const nativeDate = new Date(date.year, date.month - 1, date.day);
+	return nativeDate.toLocaleDateString(locale, options);
+}
+
+/**
+ * Calculate age from a birthday (and optional death date)
+ */
+export function calculateAge(
+	birthday: string | null | undefined,
+	deathday: string | null | undefined = null,
+): number | null {
+	if (!birthday) return null;
+
+	const birthDate = parseISODate(birthday);
+	if (!birthDate) return null;
+
+	const endDate = deathday ? parseISODate(deathday) : getToday();
+	if (!endDate) return null;
+
+	let age = endDate.year - birthDate.year;
+
+	// Adjust if birthday hasn't occurred yet this year
+	if (
+		endDate.month < birthDate.month ||
+		(endDate.month === birthDate.month && endDate.day < birthDate.day)
+	) {
+		age--;
+	}
+
+	return age;
+}
+
+/**
+ * Check if a date's day and month match today's day and month
+ */
+export function isDayAndMonthToday(
+	dateString: string | null | undefined,
+): boolean {
+	if (!dateString) return false;
+
+	const date = parseISODate(dateString);
+	if (!date) return false;
+
+	const todayDate = getToday();
+	return date.month === todayDate.month && date.day === todayDate.day;
+}
+
+/**
+ * Generate calendar data for a year (for heatmap visualization)
+ */
+export function getCalendar(data: { [key: string]: number }, year: number) {
+	// Weeks start on Monday (en-GB) — each row of the heatmap is a weekday.
+	const base = startOfWeek(new CalendarDate(year, 1, 1), "en-GB");
+
+	const out: {
+		max: number;
+		calendar: Array<Array<{ date: string; value: number } | undefined>>;
+	} = { max: 0, calendar: [] };
+
+	out.calendar = Array.from({ length: 7 }, (_, i) => {
+		const start = base.add({ days: i });
+		return Array.from({ length: 53 }, (_, j) => {
+			const day = start.add({ weeks: j });
+			if (day.year === year) {
+				const date = toISODate(day);
+				const value = data[date] ?? 0;
+				if (value > out.max) {
+					out.max = value;
+				}
+				return { date, value };
+			}
+			return undefined;
+		});
+	});
+
+	return out;
+}
