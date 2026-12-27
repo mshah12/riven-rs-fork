@@ -28,6 +28,23 @@ use crate::state::{CachedEntry, DirEntry, MOVIES_INO, OpenedFile, ROOT_INO, SHOW
 
 const TTL: Duration = Duration::from_secs(300);
 
+/// Upper bound for a synchronous DB lookup on a FUSE dispatcher thread
+/// (lookup/getattr/open/readdir). These are indexed sub-millisecond queries;
+/// the timeout only fires when Postgres is wedged, where replying ENOENT /
+/// an empty directory beats head-of-line blocking one of the 4 dispatcher
+/// threads (and eventually the whole mount) indefinitely.
+const FUSE_DB_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn block_on_with_timeout<T>(
+    runtime: &tokio::runtime::Handle,
+    timeout: Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    runtime
+        .block_on(async move { tokio::time::timeout(timeout, future).await })
+        .ok()
+}
+
 /// Reject hidden files (`.trickplay`, `.nfo`, etc.) and known ignored names
 /// that media servers probe for but the VFS never serves.
 fn is_ignored_name(name: &str) -> bool {
@@ -111,7 +128,11 @@ fn populate_entries(
     } else {
         FileType::Directory
     };
-    let Ok(names) = runtime.block_on(directory_entry_paths(layout, path)) else {
+    let Some(Ok(names)) = block_on_with_timeout(
+        runtime,
+        FUSE_DB_TIMEOUT,
+        directory_entry_paths(layout, path),
+    ) else {
         return;
     };
     for name in names {
@@ -239,6 +260,7 @@ impl FuseStats {
 
 struct RivenFsInner {
     vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+    library_revision: Arc<AtomicU64>,
     filesystem_settings_revision: Arc<AtomicU64>,
     stream_client: reqwest::Client,
     link_request_tx: mpsc::Sender<riven_core::stream_link::LinkRequest>,
@@ -259,6 +281,7 @@ pub struct RivenFs {
 impl RivenFs {
     pub fn new(
         vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+        library_revision: Arc<AtomicU64>,
         filesystem_settings_revision: Arc<AtomicU64>,
         stream_client: reqwest::Client,
         link_request_tx: mpsc::Sender<riven_core::stream_link::LinkRequest>,
@@ -267,6 +290,7 @@ impl RivenFs {
         Self {
             inner: Arc::new(RivenFsInner {
                 vfs_layout,
+                library_revision,
                 filesystem_settings_revision,
                 stream_client,
                 link_request_tx,
@@ -290,8 +314,9 @@ impl RivenFsInner {
     }
 
     fn refresh_caches_if_needed(&self) {
-        let revision = self.filesystem_settings_revision.load(Ordering::SeqCst);
-        self.state.refresh(revision);
+        let library = self.library_revision.load(Ordering::SeqCst);
+        let settings = self.filesystem_settings_revision.load(Ordering::SeqCst);
+        self.state.refresh(library, settings);
     }
 
     /// Resolve a VFS path to its current `filesystem_entries` row. Always
@@ -323,13 +348,16 @@ impl RivenFsInner {
             }
             _ => return None,
         };
-        self.runtime
-            .block_on(repo::get_filesystem_entry_by_path(&actual_path))
-            .ok()
-            .flatten()
-            .map(CachedEntry::from_db)
-            .filter(|entry| entry.matches_profile(profile_key.as_deref()))
-            .map(Arc::new)
+        block_on_with_timeout(
+            &self.runtime,
+            FUSE_DB_TIMEOUT,
+            repo::get_filesystem_entry_by_path(&actual_path),
+        )
+        .and_then(|result| result.ok())
+        .flatten()
+        .map(CachedEntry::from_db)
+        .filter(|entry| entry.matches_profile(profile_key.as_deref()))
+        .map(Arc::new)
     }
 
     /// Mint a fresh stream URL for an entry and persist it, coalescing
@@ -805,5 +833,25 @@ mod tests {
         assert_eq!(parse_usenet_url("usenet://onlyhash"), None);
         assert_eq!(parse_usenet_url("usenet://hash/0/extra"), None);
         assert_eq!(parse_usenet_url("usenet://hash/notanumber"), None);
+    }
+    #[test]
+    fn block_on_with_timeout_bounds_a_wedged_future() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        assert_eq!(
+            super::block_on_with_timeout(&handle, Duration::from_secs(5), async { 42 }),
+            Some(42)
+        );
+        assert_eq!(
+            super::block_on_with_timeout(
+                &handle,
+                Duration::from_millis(10),
+                std::future::pending::<i32>(),
+            ),
+            None
+        );
     }
 }

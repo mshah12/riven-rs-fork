@@ -1,10 +1,10 @@
 //! Keeps the symlink tree in step with the library.
 //!
 //! Two things move the tree: the library changing, and the reader changing the
-//! filesystem settings. Both already bump `filesystem_settings_revision`, so
-//! that counter is the signal -- the same one the VFS refreshes its caches
-//! from. A download burst bumps it once per file, so a change is allowed to
-//! settle before the tree is walked.
+//! filesystem settings. Both bump `library_revision`, so that counter is the
+//! signal -- the same one the VFS refreshes its directory caches from. A
+//! download burst bumps it once per file, so a change is allowed to settle
+//! before the tree is walked.
 //!
 //! A slow sweep runs underneath that, because not every way an entry leaves the
 //! library bumps the counter: the usenet health check deletes a corrupt entry
@@ -34,7 +34,7 @@ const SWEEP_TICKS: u32 = 360; // 30 minutes at a 5 s poll.
 pub struct SymlinkSyncConfig {
     pub filesystem_settings: Arc<RwLock<FilesystemSettings>>,
     pub vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
-    pub filesystem_settings_revision: Arc<AtomicU64>,
+    pub library_revision: Arc<AtomicU64>,
     pub cancel: CancellationToken,
 }
 
@@ -60,7 +60,7 @@ pub async fn run(config: SymlinkSyncConfig) {
     let SymlinkSyncConfig {
         filesystem_settings,
         vfs_layout,
-        filesystem_settings_revision,
+        library_revision,
         cancel,
     } = config;
 
@@ -72,7 +72,7 @@ pub async fn run(config: SymlinkSyncConfig) {
         "startup",
     );
 
-    let mut last_reconciled = filesystem_settings_revision.load(Ordering::SeqCst);
+    let mut last_reconciled = library_revision.load(Ordering::SeqCst);
     let mut pending: Option<u64> = None;
     let mut settled_for = 0u32;
     let mut since_sweep = 0u32;
@@ -84,7 +84,7 @@ pub async fn run(config: SymlinkSyncConfig) {
         }
 
         since_sweep += 1;
-        let revision = filesystem_settings_revision.load(Ordering::SeqCst);
+        let revision = library_revision.load(Ordering::SeqCst);
 
         if revision != last_reconciled {
             if pending == Some(revision) {

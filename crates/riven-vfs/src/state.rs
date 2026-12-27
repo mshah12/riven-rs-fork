@@ -82,7 +82,8 @@ impl CachedEntry {
 }
 
 pub(crate) struct VfsState {
-    revision: AtomicU64,
+    library_revision: AtomicU64,
+    settings_revision: AtomicU64,
     pub file_handles: DashMap<u64, OpenedFile>,
     path_to_ino: DashMap<Arc<str>, u64>,
     ino_to_path: DashMap<u64, Arc<str>>,
@@ -94,7 +95,8 @@ pub(crate) struct VfsState {
 impl VfsState {
     pub(crate) fn new() -> Self {
         let state = Self {
-            revision: AtomicU64::new(0),
+            library_revision: AtomicU64::new(0),
+            settings_revision: AtomicU64::new(0),
             file_handles: DashMap::new(),
             path_to_ino: DashMap::new(),
             ino_to_path: DashMap::new(),
@@ -114,16 +116,27 @@ impl VfsState {
         self.ino_to_path.insert(ino, path);
     }
 
-    pub(crate) fn refresh(&self, revision: u64) {
-        if self.revision.load(Ordering::SeqCst) == revision {
-            return;
+    pub(crate) fn refresh(&self, library_revision: u64, settings_revision: u64) {
+        if self.library_revision.load(Ordering::SeqCst) != library_revision {
+            self.readdir_cache.clear();
+            self.library_revision
+                .store(library_revision, Ordering::SeqCst);
         }
-        self.readdir_cache.clear();
-        // A settings change can repoint a path at different bytes, so a warm
-        // read-ahead for it is no longer trustworthy. Storing the new revision
-        // is the invalidation: it is half of every read-ahead cache key, so
-        // units fetched under the old one become unreachable.
-        self.revision.store(revision, Ordering::SeqCst);
+        if self.settings_revision.load(Ordering::SeqCst) != settings_revision {
+            // Ensure readdir_cache is cleared even if a caller bumped only
+            // settings_revision in isolation (production bumps both).
+            self.readdir_cache.clear();
+            // A settings change can repoint a path at different bytes, so a
+            // warm read-ahead for it is no longer trustworthy. Storing the new
+            // settings_revision is the invalidation: it is part of every
+            // read-ahead cache key, so units fetched under the old one become
+            // unreachable. Library-only bumps deliberately leave it untouched
+            // so background downloads do not strand active playback cushions
+            // (a same-path replacement relies on `FileKey::size`, matching
+            // `FileKey::bridge`).
+            self.settings_revision
+                .store(settings_revision, Ordering::SeqCst);
+        }
     }
 
     /// This file's identity in the shared read-ahead cache.
@@ -135,7 +148,7 @@ impl VfsState {
     /// in the shared LRU, which is what reclaims it.
     pub(crate) fn file_key(&self, ino: u64, size: u64) -> FileKey {
         FileKey {
-            revision: self.revision.load(Ordering::SeqCst),
+            revision: self.settings_revision.load(Ordering::SeqCst),
             ino,
             size,
         }
@@ -250,7 +263,7 @@ mod tests {
         let state = VfsState::new();
         let ino = state.get_or_create_ino("/movies/Film/film.mkv");
         let before = state.file_key(ino, SIZE);
-        state.refresh(1);
+        state.refresh(1, 1);
         // A new key, so every unit cached under the old one is unreachable.
         assert_ne!(before, state.file_key(ino, SIZE));
     }
@@ -277,6 +290,29 @@ mod tests {
         assert_eq!(state.path(first).as_deref(), Some("/movies/Film"));
     }
 
+    /// Accepted tradeoff: a library-only bump (download persist) clears the
+    /// directory cache so new files appear immediately, while keeping
+    /// `FileKey` stable so active streams keep their warm read-ahead units. A
+    /// hypothetical same-path, byte-identical-size replacement will not strand
+    /// warm units on download; `FileKey::size` is the guard against layout
+    /// changes, matching what `FileKey::bridge` already relies on.
+    #[test]
+    fn a_library_change_clears_directory_cache_without_stranding_read_ahead() {
+        let state = VfsState::new();
+        let ino = state.get_or_create_ino("/movies/Film/film.mkv");
+        let before = state.file_key(ino, SIZE);
+        state.cache_directory_entries(
+            ROOT_INO,
+            vec![(MOVIES_INO, FileType::Directory, "movies".to_string())],
+        );
+        assert!(state.directory_entries(ROOT_INO).is_some());
+
+        state.refresh(1, 0);
+
+        assert!(state.directory_entries(ROOT_INO).is_none());
+        assert_eq!(before, state.file_key(ino, SIZE));
+    }
+
     #[test]
     fn directory_cache_is_cleared_when_settings_change() {
         let state = VfsState::new();
@@ -285,7 +321,7 @@ mod tests {
             vec![(MOVIES_INO, FileType::Directory, "movies".to_string())],
         );
         assert!(state.directory_entries(ROOT_INO).is_some());
-        state.refresh(1);
+        state.refresh(1, 1);
         assert!(state.directory_entries(ROOT_INO).is_none());
     }
 

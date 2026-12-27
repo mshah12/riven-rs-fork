@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 /// the origin's own instead of straddling them.
 ///
 /// Presence is the signal: a layout means the origin fetches articles, and
-/// read-ahead sizes its cushion in bytes and divides by `chunk_size`. Absence
-/// means a plain ranged HTTP origin, chunked into 8 MiB by the reader.
+/// read-ahead sizes its cushion in articles. Absence means a plain ranged HTTP
+/// origin, chunked into 32 MiB by the reader.
 #[derive(Debug, Clone)]
 pub struct SourceLayout {
     /// Natural fetch unit — one usenet article's decoded size.
@@ -149,6 +149,18 @@ pub struct HttpSource {
     refresh: Option<LinkRefresher>,
 }
 
+/// Exact allocation target for an inclusive `[start, end]` range response,
+/// clamped to `Content-Length` when the origin sends one so a short tail never
+/// over-allocates.
+fn range_capacity(start: u64, end: u64, content_length: Option<u64>) -> usize {
+    if end < start {
+        return 0;
+    }
+    let range_len = (end - start).saturating_add(1);
+    let capacity = range_len.min(content_length.unwrap_or(range_len));
+    usize::try_from(capacity).unwrap_or(0)
+}
+
 impl HttpSource {
     pub fn new(
         client: reqwest::Client,
@@ -203,7 +215,10 @@ impl HttpSource {
         if !status.is_success() {
             return Err(format!("origin returned {status}"));
         }
-        let mut output = BytesMut::new();
+        // Preallocate once for the full range (up to a 32 MiB unit) instead of
+        // growing from zero through repeated doubling reallocations and copies.
+        let mut output =
+            BytesMut::with_capacity(range_capacity(start, end, response.content_length()));
         let mut sent = false;
         while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
             output.extend_from_slice(&chunk);
@@ -285,5 +300,42 @@ impl ByteSource for HttpSource {
 
     fn size(&self) -> u64 {
         self.size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range_capacity;
+
+    const UNIT_32_MIB: u64 = 32 * 1024 * 1024;
+
+    #[test]
+    fn range_capacity_uses_full_range_when_content_length_absent() {
+        assert_eq!(
+            range_capacity(0, UNIT_32_MIB - 1, None),
+            UNIT_32_MIB as usize
+        );
+    }
+
+    #[test]
+    fn range_capacity_clamps_to_smaller_content_length() {
+        assert_eq!(
+            range_capacity(0, UNIT_32_MIB - 1, Some(1_048_576)),
+            1_048_576
+        );
+    }
+
+    #[test]
+    fn range_capacity_ignores_content_length_larger_than_range() {
+        assert_eq!(
+            range_capacity(0, UNIT_32_MIB - 1, Some(UNIT_32_MIB * 4)),
+            UNIT_32_MIB as usize
+        );
+    }
+
+    #[test]
+    fn range_capacity_handles_single_byte_and_inverted_range() {
+        assert_eq!(range_capacity(42, 42, None), 1);
+        assert_eq!(range_capacity(10, 9, Some(100)), 0);
     }
 }

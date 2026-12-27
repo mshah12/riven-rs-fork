@@ -91,6 +91,13 @@ pub struct JobQueue {
     pub reindex_config: Arc<RwLock<ReindexConfig>>,
     pub filesystem_settings: Arc<RwLock<FilesystemSettings>>,
     pub vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+    /// Bumped whenever library contents or filesystem settings change: invalidates
+    /// VFS directory listings and signals the symlink reconciler, without touching
+    /// `FileKey`s in the read-ahead cache.
+    pub library_revision: Arc<AtomicU64>,
+    /// Bumped only when filesystem settings change: folded into VFS `FileKey`s
+    /// so layout/profile edits strand warm read-ahead units while ordinary
+    /// downloads leave unrelated streams warm.
     pub filesystem_settings_revision: Arc<AtomicU64>,
     pub retry_interval_secs: Arc<AtomicU64>,
     /// Hard ceiling on consecutive scrape failures before an item is marked

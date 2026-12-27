@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use futures::stream::{self, StreamExt};
-
 use riven_core::events::RivenEvent;
 use riven_core::types::*;
 use riven_db::repo;
@@ -256,6 +254,26 @@ pub async fn start(id: i64, job: &ScrapeJob, queue: &JobQueue) {
         .await;
 }
 
+/// Group upserted stream ids by the item each candidate belongs to,
+/// dropping candidates whose row is missing and de-duplicating ids per
+/// target. Pure so the batching in `parse_results` is unit-testable
+/// without a database.
+fn group_stream_ids_by_target(
+    targets: &[(String, i64)],
+    id_by_hash: &HashMap<String, i64>,
+) -> std::collections::BTreeMap<i64, Vec<i64>> {
+    let mut grouped: std::collections::BTreeMap<i64, Vec<i64>> = Default::default();
+    for (info_hash, target) in targets {
+        if let Some(stream_id) = id_by_hash.get(info_hash) {
+            let ids = grouped.entry(*target).or_default();
+            if !ids.contains(stream_id) {
+                ids.push(*stream_id);
+            }
+        }
+    }
+    grouped
+}
+
 pub async fn parse_results(id: i64, job: &ParseScrapeResultsJob, queue: &JobQueue) {
     let responses = job.responses.clone();
 
@@ -311,66 +329,69 @@ pub async fn parse_results(id: i64, job: &ParseScrapeResultsJob, queue: &JobQueu
         "parse: filtered the scraped streams down to the ones matching this item and the active profiles"
     );
 
-    let links: Vec<(i64, bool)> = stream::iter(ranked)
-        .map(|candidate| {
-            async move {
-                let target = candidate.reassign_to.unwrap_or(id);
-                // NZB candidates carry their own fetch URL: an NZB info_hash
-                // is a SHA-1 of that URL, so the row is the only place the
-                // handle survives. A torrent's info_hash *is* its handle, so
-                // it keeps the synthetic magnet.
-                let handle = candidate
-                    .source_url
-                    .clone()
-                    .unwrap_or_else(|| build_magnet_uri(&candidate.info_hash));
-                let stream = match repo::upsert_stream(
-                    &candidate.info_hash,
-                    &handle,
-                    candidate.parsed_data,
-                    candidate.rank,
-                    candidate.file_size_bytes,
-                )
-                .await
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::error!(
-                            id,
-                            error = %e,
-                            info_hash = %candidate.info_hash,
-                            release = %candidate.title,
-                            "parse: could not save this stream, dropping it from the candidates"
-                        );
-                        return (target, false);
-                    }
-                };
-                match repo::link_stream_to_item(target, stream.id).await {
-                    Ok(inserted) => (target, inserted),
-                    Err(e) => {
-                        tracing::error!(
-                            id,
-                            error = %e,
-                            info_hash = %candidate.info_hash,
-                            release = %candidate.title,
-                            "parse: saved the stream but could not attach it to the item, so it will not be downloaded"
-                        );
-                        (target, false)
-                    }
+    // Batch persistence: one upsert statement for all candidates plus one
+    // link insert per distinct target item, instead of two DB round trips
+    // per candidate (~400 queries for a 200-candidate parse). The batch
+    // helpers already existed for exactly this; semantics are unchanged
+    // (same conflict clauses, same inserted-link counting, reassigned
+    // episodes still only queued when a link was actually created).
+    let mut upserts: Vec<repo::StreamUpsert> = Vec::with_capacity(ranked.len());
+    let mut targets: Vec<(String, i64)> = Vec::with_capacity(ranked.len());
+    for candidate in ranked {
+        let target = candidate.reassign_to.unwrap_or(id);
+        // NZB candidates carry their own fetch URL: an NZB info_hash
+        // is a SHA-1 of that URL, so the row is the only place the
+        // handle survives. A torrent's info_hash *is* its handle, so
+        // it keeps the synthetic magnet.
+        let handle = candidate
+            .source_url
+            .unwrap_or_else(|| build_magnet_uri(&candidate.info_hash));
+        targets.push((candidate.info_hash.clone(), target));
+        upserts.push(repo::StreamUpsert {
+            info_hash: candidate.info_hash,
+            magnet: handle,
+            parsed_data: candidate.parsed_data,
+            rank: candidate.rank,
+            file_size_bytes: candidate.file_size_bytes,
+        });
+    }
+
+    let mut links: Vec<(i64, u64)> = Vec::new();
+    match repo::upsert_streams(&upserts).await {
+        Ok(rows) => {
+            let id_by_hash: HashMap<String, i64> =
+                rows.into_iter().map(|s| (s.info_hash, s.id)).collect();
+            for (target, stream_ids) in group_stream_ids_by_target(&targets, &id_by_hash) {
+                match repo::link_streams_to_item(target, &stream_ids).await {
+                    Ok(inserted) => links.push((target, inserted)),
+                    Err(e) => tracing::error!(
+                        id,
+                        error = %e,
+                        target,
+                        "parse: saved streams but could not attach them to the item, so they will not be downloaded"
+                    ),
                 }
             }
-        })
-        .buffer_unordered(4)
-        .filter(|(_, inserted)| futures::future::ready(*inserted))
-        .collect()
-        .await;
-    let new_stream_count = links.iter().filter(|(target, _)| *target == id).count();
+        }
+        Err(e) => tracing::error!(
+            id,
+            error = %e,
+            candidates = upserts.len(),
+            "parse: could not save scraped streams, dropping them from the candidates"
+        ),
+    }
+    let new_stream_count: usize = links
+        .iter()
+        .filter(|(target, _)| *target == id)
+        .map(|(_, inserted)| *inserted as usize)
+        .sum();
 
     // Releases that named a different episode by title were linked to that
     // episode instead; give it a chance to download them.
-    let reassigned: std::collections::HashSet<i64> = links
+    let reassigned: Vec<i64> = links
         .iter()
+        .filter(|(target, inserted)| *target != id && *inserted > 0)
         .map(|(target, _)| *target)
-        .filter(|target| *target != id)
         .collect();
     for target in reassigned {
         tracing::info!(
@@ -463,5 +484,33 @@ pub async fn parse_results(id: i64, job: &ParseScrapeResultsJob, queue: &JobQueu
                 },
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::group_stream_ids_by_target;
+    use std::collections::HashMap;
+
+    #[test]
+    fn groups_ids_by_target_dedupes_and_drops_missing() {
+        let targets = vec![
+            ("a".to_string(), 1),
+            ("b".to_string(), 1),
+            ("a".to_string(), 1),
+            ("c".to_string(), 2),
+            ("missing".to_string(), 2),
+        ];
+        let id_by_hash: HashMap<String, i64> = [
+            ("a".to_string(), 10),
+            ("b".to_string(), 11),
+            ("c".to_string(), 12),
+        ]
+        .into_iter()
+        .collect();
+        let grouped = group_stream_ids_by_target(&targets, &id_by_hash);
+        assert_eq!(grouped.get(&1), Some(&vec![10, 11]));
+        assert_eq!(grouped.get(&2), Some(&vec![12]));
+        assert_eq!(grouped.len(), 2);
     }
 }

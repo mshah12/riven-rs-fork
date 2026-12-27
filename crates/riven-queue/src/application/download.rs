@@ -24,7 +24,10 @@ use crate::{DownloadJob, JobQueue, RankStreamsJob};
 
 use self::persist::finalize_download_success;
 
-use self::candidates::{TitleMatchContext, rank_streams_for_profile};
+use self::candidates::{
+    TitleMatchContext, group_equal_quality_tiers, rank_streams_for_profile,
+    rank_streams_for_profile_with_quality,
+};
 use self::execute::{DownloadAttemptOutcome, attempt_download};
 
 /// Step 1 of the download flow: validate the item is in a processable state
@@ -776,9 +779,11 @@ async fn run_downloads(
             continue;
         }
 
-        let mut ranked = rank_streams_for_profile(streams, item, profile_settings, &title_ctx);
-        ranked.truncate(MAX_RANKED_CANDIDATES_PER_PROFILE);
-        if ranked.is_empty() {
+        let tiers = group_equal_quality_tiers(
+            rank_streams_for_profile_with_quality(streams, item, profile_settings, &title_ctx),
+            MAX_RANKED_CANDIDATES_PER_PROFILE,
+        );
+        if tiers.is_empty() {
             tracing::debug!(
                 id,
                 title = %item.title,
@@ -793,167 +798,209 @@ async fn run_downloads(
         let (max_size_bytes, min_size_bytes) = profile_size_bounds(&bitrate_limits, item);
 
         let mut profile_done = false;
-        'streams: for stream in ranked {
+        // Walk equal-quality tiers in descending quality order, and within each
+        // tier walk `plugin_providers` outer (Real-Debrid > Premiumize > TorBox)
+        // across all tied candidates. `CacheMemo` already batch-checks all top
+        // ranked hashes on the first provider in one call, so an equal-quality
+        // candidate cached on Real-Debrid is tried before querying or burning
+        // Premiumize quota on an earlier DB-ordered tie, while a strictly
+        // better release still wins its own higher tier first.
+        'tiers: for tier in tiers {
             if profile_done {
                 break;
             }
-            if queue.is_cancelled(id).await {
-                tracing::debug!(
-                    id,
-                    title = %item.title,
-                    "download: cancelled by the user, stopping without trying the remaining streams"
-                );
-                return DownloadWalkOutcome::Finished;
-            }
-
-            if profile_satisfied_mid_walk(id, item.item_type, profile_name).await {
-                tracing::debug!(
-                    id,
-                    title = %item.title,
-                    profile = profile_name,
-                    "download: this quality profile was satisfied mid-walk, stopping"
-                );
-                done_profiles.insert(profile_name.clone());
-                any_success = true;
-                break;
-            }
-
-            if let Some(size) = stream.file_size_bytes
-                && size >= 0
-                && !passes_size_bounds(size.unsigned_abs(), max_size_bytes, min_size_bytes)
-            {
-                tracing::debug!(
-                    id,
-                    info_hash = %stream.info_hash,
-                    title = %item.title,
-                    file_size = size,
-                    max_size_bytes,
-                    min_size_bytes,
-                    "download: skipping stream, its file size is outside the configured bitrate limits"
-                );
+            let eligible: Vec<&Stream> = tier
+                .into_iter()
+                .filter(|stream| {
+                    if let Some(size) = stream.file_size_bytes
+                        && size >= 0
+                        && !passes_size_bounds(size.unsigned_abs(), max_size_bytes, min_size_bytes)
+                    {
+                        tracing::debug!(
+                            id,
+                            info_hash = %stream.info_hash,
+                            title = %item.title,
+                            file_size = size,
+                            max_size_bytes,
+                            min_size_bytes,
+                            "download: skipping stream, its file size is outside the configured bitrate limits"
+                        );
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            if eligible.is_empty() {
                 continue;
             }
 
-            // Whether *this* stream hit a deferral on every provider it was
-            // offered to. A deferred provider taught us nothing about the
-            // stream, so unlike a genuine failure it must not count toward
-            // blacklisting the stream below.
-            let mut stream_deferred = false;
-            let mut stream_unavailable = false;
+            // Whether each stream in the tier hit a deferral/unavailability on
+            // a provider or already delivered partial pack progress. A deferred
+            // or quota-unavailable provider taught us nothing about the stream,
+            // so it must not count toward blacklisting the stream below.
+            let mut stream_deferred = vec![false; eligible.len()];
+            let mut stream_unavailable = vec![false; eligible.len()];
+            let mut stream_progressed = vec![false; eligible.len()];
 
             for (plugin, provider) in plugin_providers {
-                let key = (stream.info_hash.clone(), plugin.clone(), provider.clone());
-                if attempted.contains(&key) {
-                    continue;
+                if queue.is_cancelled(id).await {
+                    tracing::debug!(
+                        id,
+                        title = %item.title,
+                        "download: cancelled by the user, stopping without trying the remaining streams"
+                    );
+                    return DownloadWalkOutcome::Finished;
                 }
 
-                let cached_files = match cache
-                    .lookup(
-                        queue,
-                        plugin,
-                        provider.as_deref(),
-                        &stream.info_hash,
-                        attempt_unknown,
-                    )
-                    .await
-                {
-                    Ok(files) => files,
-                    // This provider/indexer is rate-limited right now — try
-                    // the next provider or stream rather than abandoning the
-                    // whole walk, since it may come from an entirely
-                    // different, non-limited source.
-                    Err(WalkBlock::Deferred) => {
-                        any_deferred = true;
-                        stream_deferred = true;
+                if profile_satisfied_mid_walk(id, item.item_type, profile_name).await {
+                    tracing::debug!(
+                        id,
+                        title = %item.title,
+                        profile = profile_name,
+                        "download: this quality profile was satisfied mid-walk, stopping"
+                    );
+                    done_profiles.insert(profile_name.clone());
+                    any_success = true;
+                    profile_done = true;
+                    break 'tiers;
+                }
+
+                for (idx, stream) in eligible.iter().copied().enumerate() {
+                    if stream_progressed[idx] {
                         continue;
                     }
-                    Err(WalkBlock::Unavailable) => {
-                        any_unavailable = true;
-                        stream_unavailable = true;
+
+                    let key = (stream.info_hash.clone(), plugin.clone(), provider.clone());
+                    if attempted.contains(&key) {
                         continue;
                     }
-                };
 
-                let is_cached = cached_files.is_some();
-                if !is_cached && !attempt_unknown {
-                    continue;
-                }
+                    let cached_files = match cache
+                        .lookup(
+                            queue,
+                            plugin,
+                            provider.as_deref(),
+                            &stream.info_hash,
+                            attempt_unknown,
+                        )
+                        .await
+                    {
+                        Ok(files) => files,
+                        // This provider/indexer is rate-limited right now — try
+                        // the next provider or stream rather than abandoning the
+                        // whole walk, since it may come from an entirely
+                        // different, non-limited source.
+                        Err(WalkBlock::Deferred) => {
+                            any_deferred = true;
+                            stream_deferred[idx] = true;
+                            continue;
+                        }
+                        Err(WalkBlock::Unavailable) => {
+                            any_unavailable = true;
+                            stream_unavailable[idx] = true;
+                            continue;
+                        }
+                    };
 
-                if let Some(files) = &cached_files
-                    && !passes_bitrate_filter(files, max_size_bytes, min_size_bytes)
-                {
-                    continue;
-                }
-
-                let stores = stores_for_attempt(provider, cached_files);
-
-                match attempt_download(
-                    walk_id,
-                    provider.as_deref(),
-                    id,
-                    queue,
-                    stream,
-                    stores,
-                    Some(profile_name.as_str()),
-                    start_time,
-                    hierarchy,
-                    Some(bitrate_limits),
-                )
-                .await
-                {
-                    DownloadAttemptOutcome::Failed => {
-                        attempted.insert(key);
+                    let is_cached = cached_files.is_some();
+                    if !is_cached && !attempt_unknown {
+                        continue;
                     }
-                    DownloadAttemptOutcome::Deferred => {
-                        any_deferred = true;
-                        stream_deferred = true;
+
+                    if let Some(files) = &cached_files
+                        && !passes_bitrate_filter(files, max_size_bytes, min_size_bytes)
+                    {
+                        continue;
                     }
-                    DownloadAttemptOutcome::ProviderUnavailable => {
-                        any_unavailable = true;
-                        stream_unavailable = true;
+
+                    if queue.is_cancelled(id).await {
+                        tracing::debug!(
+                            id,
+                            title = %item.title,
+                            "download: cancelled by the user, stopping without trying the remaining streams"
+                        );
+                        return DownloadWalkOutcome::Finished;
                     }
-                    DownloadAttemptOutcome::TerminalHandled | DownloadAttemptOutcome::Succeeded => {
+
+                    if profile_satisfied_mid_walk(id, item.item_type, profile_name).await {
+                        tracing::debug!(
+                            id,
+                            title = %item.title,
+                            profile = profile_name,
+                            "download: this quality profile was satisfied mid-walk, stopping"
+                        );
                         done_profiles.insert(profile_name.clone());
                         any_success = true;
                         profile_done = true;
-                        continue 'streams;
+                        break 'tiers;
                     }
-                    DownloadAttemptOutcome::Progressed => {
-                        // Season/Show made progress but isn't fully done —
-                        // keep going with the next candidate stream instead
-                        // of stopping, so this pass can fill every episode a
-                        // good release exists for right now.
-                        any_success = true;
-                        continue 'streams;
+
+                    let stores = stores_for_attempt(provider, cached_files);
+
+                    match attempt_download(
+                        walk_id,
+                        provider.as_deref(),
+                        id,
+                        queue,
+                        stream,
+                        stores,
+                        Some(profile_name.as_str()),
+                        start_time,
+                        hierarchy,
+                        Some(bitrate_limits),
+                    )
+                    .await
+                    {
+                        DownloadAttemptOutcome::Failed => {
+                            attempted.insert(key);
+                        }
+                        DownloadAttemptOutcome::Deferred => {
+                            any_deferred = true;
+                            stream_deferred[idx] = true;
+                        }
+                        DownloadAttemptOutcome::ProviderUnavailable => {
+                            any_unavailable = true;
+                            stream_unavailable[idx] = true;
+                        }
+                        DownloadAttemptOutcome::TerminalHandled
+                        | DownloadAttemptOutcome::Succeeded => {
+                            done_profiles.insert(profile_name.clone());
+                            any_success = true;
+                            profile_done = true;
+                            break 'tiers;
+                        }
+                        DownloadAttemptOutcome::Progressed => {
+                            // Season/Show made progress on this stream; mark it
+                            // done so later providers don't re-download it, and
+                            // keep checking remaining streams in the tier/walk.
+                            any_success = true;
+                            stream_progressed[idx] = true;
+                        }
                     }
                 }
             }
 
-            // A stream that only ever hit deferrals taught us nothing —
-            // skip the blacklist so it gets a fair try again once whatever
-            // paused it clears, exactly as the old whole-walk deferral did.
-            if stream_deferred || stream_unavailable {
-                continue;
-            }
-
-            // Every configured (plugin, provider) combination was either not
-            // cached or failed outright — this release doesn't work.
-            // Blacklist it permanently: `clear_blacklisted_streams` wipes
-            // non-permanent entries at the start of the item's very next
-            // scrape (its normal job is letting a fresh scrape re-evaluate
-            // previously-rejected streams), which runs constantly on the
-            // retry cycle — a temporary entry here would be undone before it
-            // ever stopped this stream from being re-selected, defeating the
-            // point of blacklisting it at all.
-            if let Err(err) = repo::blacklist_stream_permanent_by_hash(id, &stream.info_hash).await
-            {
-                tracing::warn!(
-                    id,
-                    info_hash = %stream.info_hash,
-                    title = %item.title,
-                    %err,
-                    "download: could not blacklist an unusable stream, it may be reselected next cycle"
-                );
+            // Every configured (plugin, provider) combination was evaluated for
+            // every stream in this tier without completing the profile. Any
+            // stream that neither progressed nor hit a deferral/quota block
+            // failed outright across all providers — blacklist it permanently
+            // (a temporary entry would be wiped by the next scrape's
+            // clear_blacklisted_streams before it stopped re-selection).
+            for (idx, stream) in eligible.iter().copied().enumerate() {
+                if stream_progressed[idx] || stream_deferred[idx] || stream_unavailable[idx] {
+                    continue;
+                }
+                if let Err(err) =
+                    repo::blacklist_stream_permanent_by_hash(id, &stream.info_hash).await
+                {
+                    tracing::warn!(
+                        id,
+                        info_hash = %stream.info_hash,
+                        title = %item.title,
+                        %err,
+                        "download: could not blacklist an unusable stream, it may be reselected next cycle"
+                    );
+                }
             }
         }
     }

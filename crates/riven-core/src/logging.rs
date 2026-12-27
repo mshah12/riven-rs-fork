@@ -164,17 +164,31 @@ fn build_default_level_filter(settings: &RivenSettings) -> anyhow::Result<EnvFil
     Ok(filter)
 }
 
+/// Floor for hourly-rotated log retention so the 6-hour link-health run
+/// always sees >6 hours of history even when an older DB `general` settings
+/// blob still carries the legacy `log_max_files = 5` value.
+const MIN_HOURLY_LOG_FILES: usize = 12;
+
+fn effective_max_log_files(rotation: &Rotation, configured: usize) -> usize {
+    if *rotation == Rotation::HOURLY {
+        configured.max(MIN_HOURLY_LOG_FILES)
+    } else {
+        configured.max(1)
+    }
+}
+
 fn build_file_appender(settings: &RivenSettings) -> anyhow::Result<RollingFileAppender> {
     let rotation = match settings.log_rotation.to_ascii_lowercase().as_str() {
         "daily" => Rotation::DAILY,
         "hourly" => Rotation::HOURLY,
         other => anyhow::bail!("invalid log rotation '{other}'"),
     };
+    let max_files = effective_max_log_files(&rotation, settings.log_max_files);
 
     tracing_appender::rolling::RollingFileAppender::builder()
         .rotation(rotation)
         .filename_prefix("riven.log")
-        .max_log_files(settings.log_max_files.max(1))
+        .max_log_files(max_files)
         .build(&settings.log_directory)
         .map_err(|error| anyhow::anyhow!("failed to initialize log file appender: {error}"))
 }
@@ -283,8 +297,33 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastMakeWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::build_default_level_filter;
+    use tracing_appender::rolling::Rotation;
+
+    use super::{MIN_HOURLY_LOG_FILES, build_default_level_filter, effective_max_log_files};
     use crate::settings::RivenSettings;
+
+    #[test]
+    fn default_hourly_retention_exceeds_six_hour_link_health_window() {
+        let defaults = RivenSettings::default();
+        assert_eq!(defaults.log_rotation, "hourly");
+        assert!(defaults.log_max_files >= 24);
+        assert_eq!(
+            effective_max_log_files(&Rotation::HOURLY, defaults.log_max_files),
+            defaults.log_max_files
+        );
+    }
+
+    #[test]
+    fn hourly_log_retention_floors_legacy_db_overrides_above_six_hours() {
+        assert_eq!(
+            effective_max_log_files(&Rotation::HOURLY, 5),
+            MIN_HOURLY_LOG_FILES
+        );
+        assert!(MIN_HOURLY_LOG_FILES > 6);
+        assert_eq!(effective_max_log_files(&Rotation::HOURLY, 48), 48);
+        assert_eq!(effective_max_log_files(&Rotation::DAILY, 5), 5);
+        assert_eq!(effective_max_log_files(&Rotation::DAILY, 0), 1);
+    }
 
     fn directives(settings: &RivenSettings) -> String {
         build_default_level_filter(settings).unwrap().to_string()

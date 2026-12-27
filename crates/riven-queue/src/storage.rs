@@ -54,6 +54,7 @@ impl JobQueue {
                 filesystem_settings.clone(),
             ))),
             filesystem_settings: Arc::new(RwLock::new(filesystem_settings)),
+            library_revision: Arc::new(AtomicU64::new(0)),
             filesystem_settings_revision: Arc::new(AtomicU64::new(0)),
             retry_interval_secs: Arc::new(AtomicU64::new(retry_interval_secs)),
             maximum_scrape_attempts: Arc::new(AtomicU32::new(maximum_scrape_attempts)),

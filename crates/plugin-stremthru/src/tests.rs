@@ -48,3 +48,26 @@ fn store_score_key_is_namespaced_by_store() {
         "plugin:stremthru:store-score:realdebrid"
     );
 }
+
+#[test]
+fn by_score_tie_breaks_full_provider_priority() {
+    use std::cmp::Ordering;
+    let scores = std::collections::HashMap::new();
+    assert_eq!(
+        by_score(&scores, "realdebrid", "premiumize"),
+        Ordering::Less
+    );
+    assert_eq!(by_score(&scores, "premiumize", "torbox"), Ordering::Less);
+    assert_eq!(by_score(&scores, "torbox", "alldebrid"), Ordering::Less);
+    assert_eq!(
+        by_score(&scores, "premiumize", "realdebrid"),
+        Ordering::Greater
+    );
+    // Health still overrides priority (documented Dec 14 design).
+    let scores: std::collections::HashMap<String, i64> =
+        [("premiumize".to_string(), 5)].into_iter().collect();
+    assert_eq!(
+        by_score(&scores, "premiumize", "realdebrid"),
+        Ordering::Less
+    );
+}

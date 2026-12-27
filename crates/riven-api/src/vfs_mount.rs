@@ -13,6 +13,7 @@ struct MountedVfs {
 
 struct VfsMountConfig {
     vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+    library_revision: Arc<AtomicU64>,
     filesystem_settings_revision: Arc<AtomicU64>,
     stream_client: reqwest::Client,
     link_request_tx: mpsc::Sender<LinkRequest>,
@@ -29,6 +30,7 @@ impl VfsMountManager {
     pub fn new(
         initial_path: &str,
         vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+        library_revision: Arc<AtomicU64>,
         filesystem_settings_revision: Arc<AtomicU64>,
         stream_client: reqwest::Client,
         link_request_tx: mpsc::Sender<LinkRequest>,
@@ -36,6 +38,7 @@ impl VfsMountManager {
     ) -> Result<Self> {
         let config = VfsMountConfig {
             vfs_layout,
+            library_revision,
             filesystem_settings_revision,
             stream_client,
             link_request_tx,
@@ -85,6 +88,7 @@ fn mount_with_config(mount_path: &str, config: &VfsMountConfig) -> Result<Option
     let Some(session) = riven_vfs::mount(
         mount_path,
         config.vfs_layout.clone(),
+        config.library_revision.clone(),
         config.filesystem_settings_revision.clone(),
         config.stream_client.clone(),
         config.link_request_tx.clone(),

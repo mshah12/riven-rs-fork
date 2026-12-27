@@ -1,6 +1,10 @@
 //! Phase 3 ops API: request timeline, duplicate versions, provider metrics.
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use async_graphql::*;
 use riven_db::repo;
+use riven_queue::JobQueue;
 use crate::schema::auth::{Capability, require};
 
 #[derive(SimpleObject)]
@@ -44,6 +48,13 @@ pub struct ProviderMetric {
     /// Collapse identical-hash copies, keeping canonical path/provider-best.
     async fn dedupe_identical_versions(&self, ctx:&Context<'_>, item_id:i64) -> Result<i64> {
         require(ctx, Capability::DeleteItems)?;
-        Ok(repo::dedupe_identical(item_id).await? as i64)
+        let queue = ctx.data::<Arc<JobQueue>>()?;
+        let deleted = repo::dedupe_identical(item_id).await?;
+        // Keeper transplant/profile-union only happens in a group where a
+        // locked loser is deleted, so deleted > 0 covers every change.
+        if deleted > 0 {
+            queue.filesystem_settings_revision.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(deleted as i64)
     }
 }

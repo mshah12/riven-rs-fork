@@ -99,9 +99,7 @@ pub async fn finalize_download_success(
 ) {
     sync_item_request_state(item).await;
 
-    queue
-        .filesystem_settings_revision
-        .fetch_add(1, Ordering::SeqCst);
+    queue.library_revision.fetch_add(1, Ordering::SeqCst);
 
     let duration = start_time.elapsed();
     queue

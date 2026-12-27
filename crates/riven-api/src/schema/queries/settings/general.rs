@@ -56,8 +56,8 @@ fn general_settings_schema_fields(
                 .with_description("Rotate log files on this schedule. Takes effect after restart."),
             SettingField::new("log_max_files", "Retained log files", FieldType::Number)
                 .with_section("Logging")
-                .with_default("5")
-                .with_description("Maximum number of rotated log files to keep on disk. Takes effect after restart."),
+                .with_default("24")
+                .with_description("Maximum number of rotated log files to keep on disk (hourly rotation retains at least 12). Takes effect after restart."),
             SettingField::new("vfs_debug_logging", "VFS debug logging", FieldType::Boolean)
                 .with_section("Logging")
                 .with_description("Log detailed virtual filesystem activity. Enable when troubleshooting file access issues."),

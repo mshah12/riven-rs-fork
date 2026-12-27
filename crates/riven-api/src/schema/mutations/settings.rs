@@ -222,6 +222,10 @@ async fn apply_general_settings(ctx: &Context<'_>, mut settings: serde_json::Val
     *queue.vfs_layout.write().await = VfsLibraryLayout::new(filesystem.clone());
 
     if filesystem_changed {
+        // Settings edits can move the tree and repoint existing paths, so bump
+        // both the directory/symlink counter and the read-ahead invalidation
+        // counter.
+        queue.library_revision.fetch_add(1, Ordering::SeqCst);
         queue
             .filesystem_settings_revision
             .fetch_add(1, Ordering::SeqCst);

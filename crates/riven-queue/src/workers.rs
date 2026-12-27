@@ -230,6 +230,34 @@ macro_rules! register_worker {
     }};
 }
 
+/// Concurrency for one `(plugin, event)` hook queue.
+///
+/// Plugin hooks are provider-API-bound, not CPU-bound: uncapped (`plugin_n`), a
+/// multi-season add fans out dozens of concurrent requests per plugin and trips
+/// upstream rate limits. Scrape orchestrators already cap at 8, so an 8-wide
+/// scrape hook queue never gates them; download and cache-check queues cap at 4
+/// to match the download-walk budget and stop provider stampedes across every
+/// downloader plugin, not just a single named one.
+fn hook_concurrency(event_type: EventType, plugin_n: usize) -> usize {
+    let cap = match event_type {
+        EventType::CoreStarted | EventType::CoreShutdown => 2,
+        EventType::MediaItemDownloadRequested | EventType::MediaItemDownloadCacheCheckRequested => {
+            4
+        }
+        EventType::ContentServiceRequested => 4,
+        EventType::MediaItemScrapeRequested
+        | EventType::MediaItemIndexRequested
+        | EventType::MediaItemStreamLinkRequested
+        | EventType::MediaItemDownloadProviderListRequested
+        | EventType::DebridUserInfoRequested
+        | EventType::ActivePlaybackSessionsRequested
+        | EventType::ArtworkRequested => 8,
+        // Success/error/deleted/item-request notification hooks.
+        _ => 8,
+    };
+    cap.min(plugin_n).max(1)
+}
+
 /// `usenet_download_workers` is the connection-budget-derived concurrency for
 /// the download/rank-streams workers when usenet is configured (each ingest is
 /// capped to a fixed per-job connection budget, so `pool ÷ cap` workers fill
@@ -244,9 +272,10 @@ pub fn start_workers(queue: Arc<JobQueue>, usenet_download_workers: Option<usize
     let parse_n = cpu_n.max(5);
 
     // Download walks are provider-API-bound, not CPU-bound: 10 concurrent
-    // walks (plus 48-wide plugin hooks) turned a 387-episode multi-season
-    // add into a cache-check/add storm that rate-limited every provider
-    // (Dec 23, 2026). Cap walks at 4; a season pack is one job, and single
+    // walks (plus uncapped 48-wide plugin hooks before `hook_concurrency`)
+    // turned a 387-episode multi-season add into a cache-check/add storm that
+    // rate-limited every provider (Dec 23, 2026). Cap walks here (and download
+    // hooks at 4 in `hook_concurrency`); a season pack is one job, and single
     // movie adds never queue behind more than a handful of walks.
     let download_n = usenet_download_workers.unwrap_or_else(|| cpu_n.clamp(1, 2));
     // Scrape orchestrators fan out to every scraper per episode; cap them
@@ -326,18 +355,7 @@ pub fn start_workers(queue: Arc<JobQueue>, usenet_download_workers: Option<usize
         let q = Arc::clone(&queue);
         let storage = storage.clone();
         let worker_name = format!("hook-{plugin_name}-{}", event_type.slug());
-        // Debrid download/cache-check hooks are provider-API-bound: cap
-        // them so hundreds of episode walks cannot stampede the stores.
-        let hook_n = if plugin_name == "stremthru"
-            && matches!(
-                event_type,
-                riven_core::events::EventType::MediaItemDownloadRequested
-                    | riven_core::events::EventType::MediaItemDownloadCacheCheckRequested
-            ) {
-            4
-        } else {
-            plugin_n
-        };
+        let hook_n = hook_concurrency(*event_type, plugin_n);
         m = m.register(move |runs| {
             if runs > 0 {
                 restart_backoff(runs);
@@ -372,4 +390,48 @@ pub fn start_workers(queue: Arc<JobQueue>, usenet_download_workers: Option<usize
         );
         true
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hook_concurrency;
+    use riven_core::events::EventType;
+
+    #[test]
+    fn hook_concurrency_caps_by_event_category() {
+        let wide = 48;
+        assert_eq!(
+            hook_concurrency(EventType::MediaItemDownloadRequested, wide),
+            4
+        );
+        assert_eq!(
+            hook_concurrency(EventType::MediaItemDownloadCacheCheckRequested, wide),
+            4
+        );
+        assert_eq!(
+            hook_concurrency(EventType::MediaItemScrapeRequested, wide),
+            8
+        );
+        assert_eq!(
+            hook_concurrency(EventType::MediaItemIndexRequested, wide),
+            8
+        );
+        assert_eq!(
+            hook_concurrency(EventType::ContentServiceRequested, wide),
+            4
+        );
+        assert_eq!(hook_concurrency(EventType::CoreStarted, wide), 2);
+        assert_eq!(hook_concurrency(EventType::CoreShutdown, wide), 2);
+        assert_eq!(
+            hook_concurrency(EventType::MediaItemDownloadSuccess, wide),
+            8
+        );
+    }
+
+    #[test]
+    fn hook_concurrency_respects_plugin_n_ceiling_and_nonzero_floor() {
+        assert_eq!(hook_concurrency(EventType::MediaItemScrapeRequested, 2), 2);
+        assert_eq!(hook_concurrency(EventType::MediaItemScrapeRequested, 0), 1);
+        assert_eq!(hook_concurrency(EventType::CoreStarted, 0), 1);
+    }
 }

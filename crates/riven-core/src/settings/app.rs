@@ -106,7 +106,7 @@ impl Default for RivenSettings {
             logging_enabled: true,
             log_level: "info".into(),
             log_rotation: "hourly".into(),
-            log_max_files: 5,
+            log_max_files: 24,
             log_directory: "./logs".into(),
             gql_host: "0.0.0.0".into(),
             gql_port: 8080,

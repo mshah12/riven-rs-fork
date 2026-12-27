@@ -55,16 +55,30 @@ impl TitleMatchContext {
     }
 }
 
+/// Quality tuple `(resolution_rank, pack_preference, rank_score)` used to
+/// order candidates best-first. Candidates with an identical key have equal
+/// quality under the profile, so provider priority (`plugin_providers` order:
+/// Real-Debrid > Premiumize > TorBox) decides among them before burning a
+/// lower-priority store's quota.
+pub type CandidateQualityKey = (i32, i64, i64);
+
+#[derive(Debug, Clone, Copy)]
+pub struct RankedProfileCandidate<'a> {
+    pub stream: &'a Stream,
+    pub quality: CandidateQualityKey,
+}
+
 /// Returns the streams that pass the title re-check and the profile's fetch
-/// checks, sorted best-first. Cache state is no longer consulted here — the
-/// download loop asks each `(plugin, provider)` for cache hits per-stream.
-pub fn rank_streams_for_profile<'a>(
+/// checks, sorted best-first with their [`CandidateQualityKey`]. Cache state
+/// is not consulted here — the download loop asks each `(plugin, provider)`
+/// for cache hits per equal-quality tier.
+pub fn rank_streams_for_profile_with_quality<'a>(
     streams: &'a [Stream],
     item: &MediaItem,
     profile: &RankSettings,
     title_ctx: &TitleMatchContext,
-) -> Vec<&'a Stream> {
-    let mut scored: Vec<(&'a Stream, i64, i64)> = streams
+) -> Vec<RankedProfileCandidate<'a>> {
+    let mut scored: Vec<RankedProfileCandidate<'a>> = streams
         .iter()
         .filter_map(|stream| {
             let Some(parsed_data) = stream.parsed_data.as_ref() else {
@@ -152,8 +166,13 @@ pub fn rank_streams_for_profile<'a>(
                 return None;
             }
 
+            let resolution_rank = profile.resolution_ranks.rank_for(stream_resolution(stream));
+            let pack_pref = pack_preference(item, &parsed);
             let score = riven_rank::rank::scores::get_rank_total(&parsed, profile);
-            Some((stream, score, pack_preference(item, &parsed)))
+            Some(RankedProfileCandidate {
+                stream,
+                quality: (resolution_rank, pack_pref, score),
+            })
         })
         .collect();
 
@@ -161,15 +180,37 @@ pub fn rank_streams_for_profile<'a>(
     // pack is tried before per-episode singles so a bulk add is one
     // provider walk, not dozens. Resolution still dominates, so quality
     // is never downgraded for pack convenience; score breaks remaining ties.
-    scored.sort_by(|(a, sa, pa), (b, sb, pb)| {
-        let ra = profile.resolution_ranks.rank_for(stream_resolution(a));
-        let rb = profile.resolution_ranks.rank_for(stream_resolution(b));
-        rb.cmp(&ra)
-            .then_with(|| pb.cmp(pa))
-            .then_with(|| sb.cmp(sa))
-    });
+    scored.sort_by(|a, b| b.quality.cmp(&a.quality));
+    scored
+}
 
-    scored.into_iter().map(|(s, _, _)| s).collect()
+/// Truncate ranked candidates to `limit` and group consecutive equal-quality
+/// candidates into tiers, so the download loop walks providers outer (`RD >
+/// PM > TB`) across an equal-quality tie without ever demoting a strictly
+/// higher-quality release.
+pub fn group_equal_quality_tiers<'a>(
+    mut ranked: Vec<RankedProfileCandidate<'a>>,
+    limit: usize,
+) -> Vec<Vec<&'a Stream>> {
+    ranked.truncate(limit);
+    ranked
+        .chunk_by(|a, b| a.quality == b.quality)
+        .map(|tier| tier.iter().map(|c| c.stream).collect())
+        .collect()
+}
+
+/// Returns the streams that pass the title re-check and the profile's fetch
+/// checks, sorted best-first.
+pub fn rank_streams_for_profile<'a>(
+    streams: &'a [Stream],
+    item: &MediaItem,
+    profile: &RankSettings,
+    title_ctx: &TitleMatchContext,
+) -> Vec<&'a Stream> {
+    rank_streams_for_profile_with_quality(streams, item, profile, title_ctx)
+        .into_iter()
+        .map(|c| c.stream)
+        .collect()
 }
 
 fn pack_preference(item: &MediaItem, parsed: &ParsedData) -> i64 {
@@ -196,7 +237,10 @@ fn pack_preference(item: &MediaItem, parsed: &ParsedData) -> i64 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{TitleMatchContext, rank_streams_for_profile};
+    use super::{
+        RankedProfileCandidate, TitleMatchContext, group_equal_quality_tiers,
+        rank_streams_for_profile,
+    };
     use riven_core::types::MediaItemType;
     use riven_db::entities::{MediaItem, Stream};
     use riven_rank::RankSettings;
@@ -418,5 +462,41 @@ pub(crate) mod tests {
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].info_hash, "hashseason");
+    }
+    #[test]
+    fn equal_quality_candidates_share_a_tier_strictly_better_does_not() {
+        let a = stream(1, "hasha", "Shrek.2.2004.2160p.WEB-DL.HEVC-GROUP");
+        let b = stream(2, "hashb", "Shrek.2.2004.2160p.WEB-DL.HEVC-OTHER");
+        let better = stream(3, "hashc", "Shrek.2.2004.2160p.BluRay.REMUX.HEVC-GROUP");
+        let ranked = vec![
+            RankedProfileCandidate {
+                stream: &better,
+                quality: (10, 0, 900),
+            },
+            RankedProfileCandidate {
+                stream: &a,
+                quality: (10, 0, 500),
+            },
+            RankedProfileCandidate {
+                stream: &b,
+                quality: (10, 0, 500),
+            },
+        ];
+        let tiers = group_equal_quality_tiers(ranked, 30);
+        assert_eq!(tiers.len(), 2);
+        assert_eq!(tiers[0].len(), 1);
+        assert_eq!(tiers[0][0].info_hash, "hashc");
+        assert_eq!(tiers[1].len(), 2);
+        let ranked = vec![
+            RankedProfileCandidate {
+                stream: &a,
+                quality: (10, 0, 500),
+            },
+            RankedProfileCandidate {
+                stream: &b,
+                quality: (10, 0, 500),
+            },
+        ];
+        assert_eq!(group_equal_quality_tiers(ranked, 1)[0].len(), 1);
     }
 }

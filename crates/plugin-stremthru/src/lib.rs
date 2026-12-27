@@ -785,11 +785,23 @@ fn magnet_display_name(magnet: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn store_priority(store: &str) -> u8 {
+    if store.eq_ignore_ascii_case("realdebrid") {
+        0
+    } else if store.eq_ignore_ascii_case("premiumize") {
+        1
+    } else if store.eq_ignore_ascii_case("torbox") {
+        2
+    } else {
+        3
+    }
+}
+
 /// Higher store health score first. Provider-agnostic ranking (Megh,
 /// Dec 14, 2026): candidate quality decides, provider health breaks
-/// near-ties, and Real-Debrid wins an exact tie on equal quality and
-/// health (cache integrity over TorBox speed, after repeated dead
-/// TorBox chunks Dec 14, 2026) — never a hard preference that overrides quality or health.
+/// near-ties, and provider priority (`Real-Debrid > Premiumize > TorBox`)
+/// wins an exact tie on equal quality and health — never a hard preference
+/// that overrides quality or health.
 /// Scores are clamped so long success history cannot entrench a store.
 fn by_score(score_map: &HashMap<String, i64>, a: &str, b: &str) -> std::cmp::Ordering {
     let score = |store: &str| {
@@ -799,10 +811,9 @@ fn by_score(score_map: &HashMap<String, i64>, a: &str, b: &str) -> std::cmp::Ord
             .unwrap_or_default()
             .clamp(-10, 10)
     };
-    score(b).cmp(&score(a)).then_with(|| {
-        let preferred = |store: &str| store.eq_ignore_ascii_case("realdebrid");
-        preferred(b).cmp(&preferred(a))
-    })
+    score(b)
+        .cmp(&score(a))
+        .then_with(|| store_priority(a).cmp(&store_priority(b)))
 }
 
 /// Store named by a store-locked download link

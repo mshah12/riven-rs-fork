@@ -52,24 +52,24 @@ pub struct Pool {
 /// there was none. A byte ceiling cannot express "one stream keeps its cushion
 /// and nothing else"; only the stream knows when it is done with a unit.
 ///
-/// 64 MiB leaves room for six concurrent streams at [`READ_AHEAD_PER_STREAM`]
-/// before they begin taking each other's cushion — past anything this serves at
-/// once, and still a fifth of what it used to reserve.
-pub const READ_AHEAD: Pool = Pool::new("read-ahead", "RIVEN_READ_AHEAD_CACHE_BYTES", 8192 * MIB); // patched
+/// 8192 MiB leaves room for ~14 concurrent streams at
+/// [`READ_AHEAD_PER_STREAM`] (576 MiB) before they begin taking each other's
+/// cushion.
+pub const READ_AHEAD: Pool = Pool::new("read-ahead", "RIVEN_READ_AHEAD_CACHE_BYTES", 8192 * MIB);
 
 /// What one open file holds in [`READ_AHEAD`] once trimmed to its window:
 /// cushion plus retain-behind. The figure is the memory cost of a concurrent
 /// stream, so the process target is read as `base + streams × this`.
 ///
-/// Set by the HTTP origin, whose unit riven chooses (8 + 2 units of 1 MiB, the
-/// chunk size riven-ts streams the same debrid origins at). An article origin
-/// is comparable at a typical 720 KiB segment — ~7 MiB — but the poster picks
-/// that size, so a 3.84 MB-segment post runs to ~38 MiB and is covered by
-/// [`READ_AHEAD`]'s ceiling rather than by this figure.
+/// Set by the HTTP origin, whose unit riven chooses: 16 window + 2
+/// retain-behind units of 32 MiB (a 512 MiB cushion plus 64 MiB retained behind
+/// the cursor). An article origin is smaller at a typical 720 KiB segment —
+/// ~7 MiB — and even a 3.84 MB-segment post runs to ~38 MiB, well inside this
+/// HTTP-derived figure and [`READ_AHEAD`]'s ceiling.
 ///
 /// `riven-vfs` owns the window arithmetic and asserts its numbers against this
 /// one, so the two cannot drift apart.
-pub const READ_AHEAD_PER_STREAM: u64 = 1088 * MIB; // patched: 1GiB cushion + 64MiB retain // patched: 512 cushion + 2 retain
+pub const READ_AHEAD_PER_STREAM: u64 = 576 * MIB;
 /// Deserialized `NzbMeta`. Every usenet read consults it before it can plan
 /// anything, and a miss costs a database round trip plus a deserialize.
 ///

@@ -1,13 +1,13 @@
 //! One bounded read-ahead engine for every immutable network source.
 //!
-//! HTTP/debrid uses an 8 MiB fetch unit and buffers eight of them. Usenet
-//! reports its decoded article size instead, and buffers eight articles — the
-//! same depth streamnzb uses. A count rather than a byte budget means the
-//! cushion's duration varies with the poster's segment size; that is accepted
-//! deliberately, to stream at streamnzb's depth. Depth is held to at least twice
-//! the number of fetches allowed on the wire, so a slow article never leaves the
-//! window with nothing left to schedule. Demand units are always dispatched
-//! before speculative units.
+//! HTTP/debrid uses a 32 MiB fetch unit and buffers 16 of them (a 512 MiB
+//! cushion). Usenet reports its decoded article size instead, and buffers eight
+//! articles — the same depth streamnzb uses. A count rather than a byte budget
+//! means the cushion's duration varies with the poster's segment size; that is
+//! accepted deliberately, to stream at streamnzb's depth. Depth is held to at
+//! least twice the number of fetches allowed on the wire, so a slow article
+//! never leaves the window with nothing left to schedule. Demand units are
+//! always dispatched before speculative units.
 //!
 //! Decoded units live in one process-wide [`UnitCache`] keyed by file; the
 //! window and cursor stay per-handle. streamnzb splits it the same way, and the
@@ -32,20 +32,20 @@ const MIB: u64 = 1024 * 1024;
 /// The range request we impose on a plain ranged HTTP origin, which has no
 /// fetch unit of its own.
 ///
-/// 1 MiB, matching riven-ts's `chunkSize` (`vfs/config.ts`) against the same
-/// debrid origins. It was 8 MiB, which made the cushion below 64 MiB for a
-/// single open file — a sixth of the whole read-ahead cache per stream. riven
-/// picks this number, unlike an article's size, which the poster picks.
-const HTTP_CHUNK: u64 = 32 * MIB; // patched // patched // patched
+/// 32 MiB, amortising per-range HTTP overhead on high-bitrate debrid playback
+/// while [`PARTIAL_PREFIX`] still lets probe reads complete before the whole
+/// unit lands. riven picks this number, unlike an article's size, which the
+/// poster picks.
+const HTTP_CHUNK: u64 = 32 * MIB;
 /// Units of cushion on the HTTP origin, where a unit is one [`HTTP_CHUNK`]
 /// range request.
 ///
 /// riven-ts holds no application-level cushion here at all — it keeps one
 /// open-ended response per handle and pulls chunks off it as the player asks,
 /// so its cushion is whatever the socket has buffered. riven fetches discrete
-/// ranges instead, so it has to hold its own; 8 units is 8 MiB of it, which is
-/// strictly more buffer than riven-ts runs on, at 8 MiB of memory per stream.
-const HTTP_READ_AHEAD_UNITS: usize = 32; // patched // patched // patched // patched: 512 MiB cushion
+/// ranges instead, so it has to hold its own; 16 units of 32 MiB is a 512 MiB
+/// cushion ahead of the cursor per stream.
+const HTTP_READ_AHEAD_UNITS: usize = 16;
 /// Cushion held ahead of the cursor on an article origin, in **articles**.
 ///
 /// Set to match streamnzb's `DefaultReadAhead` (8) in
@@ -65,10 +65,11 @@ const ARTICLE_READ_AHEAD_UNITS: usize = 8;
 /// nothing beyond the window schedulable, `dispatch` had nothing to pull
 /// forward. The HTTP path had the same defect and no test pinning it.
 ///
-/// 4 keeps the same half-the-window margin the article path holds, and is still
-/// four times the parallelism riven-ts gets away with — it reads one open-ended
-/// response per handle, sequentially.
-const HTTP_MAX_IN_FLIGHT_UNITS: usize = 4; // patched // patched // patched // patched: fill deep cushion
+/// 4 is a quarter of the 16-unit HTTP window (well inside the half-window
+/// ceiling [`Config::max_in_flight`] enforces), and is still four times the
+/// parallelism riven-ts gets away with — it reads one open-ended response per
+/// handle, sequentially.
+const HTTP_MAX_IN_FLIGHT_UNITS: usize = 4;
 /// Article fetches allowed on the wire at once, independent of the cushion
 /// above.
 ///
@@ -140,7 +141,7 @@ impl FileKey {
     }
 }
 
-/// Bounded by bytes, not entries: a unit is an 8 MiB HTTP chunk on one backend
+/// Bounded by bytes, not entries: a unit is a 32 MiB HTTP chunk on one backend
 /// and a ~700 KiB article on the other. Every file shares the one LRU, so a
 /// file that stops being read loses its place to one that has not.
 pub type UnitCache = ByteLru<(FileKey, u64), Bytes>;
@@ -149,7 +150,7 @@ pub type UnitCache = ByteLru<(FileKey, u64), Bytes>;
 struct Config {
     unit: u64,
     /// Whether the origin has a natural fetch unit of its own — an article —
-    /// as opposed to the 8 MiB chunk we impose on a plain ranged HTTP origin.
+    /// as opposed to the 32 MiB chunk we impose on a plain ranged HTTP origin.
     ///
     /// This, and not whether the file happens to be a RAR, is what decides the
     /// read-ahead policy. Keying it off container layout was the bug: a
@@ -188,7 +189,8 @@ impl Config {
 
     /// How many unit fetches may be on the wire at once.
     ///
-    /// Held to half the window so the cushion is always deeper than the wire is
+    /// Capped at half the window (at most — HTTP uses 4 across its 16-unit
+    /// window, a quarter) so the cushion is always deeper than the wire is
     /// wide. That margin is what [`Actor::dispatch`] needs to pull work forward
     /// past a unit that is taking its time: while the two were one number, the
     /// units around a slow one all went cached-or-active, nothing further was
@@ -761,7 +763,7 @@ impl Actor {
     /// The alignment costs at most a unit of over-read at each end. On the
     /// article origin that is free — a segment is fetched and decoded whole
     /// however few of its bytes were asked for — and on the HTTP origin it is
-    /// the same 1 MiB unit every windowed read already imposes.
+    /// the same 32 MiB unit every windowed read already imposes.
     fn spawn_probe(&mut self, mut request: ReadRequest) {
         let unit = self.config.unit;
         let first = self.config.unit_start(request.start);
@@ -1278,9 +1280,10 @@ mod tests {
     fn one_stream_costs_what_the_memory_budget_prices_it_at() {
         let config = Config::from_layout(None);
         let held = (config.window_units() as u64 + RETAIN_BEHIND_UNITS) * config.unit;
-        assert!(
-            held <= riven_core::cache::READ_AHEAD_PER_STREAM,
-            "an HTTP stream holds {held} bytes, over the {} it is budgeted",
+        assert_eq!(
+            held,
+            riven_core::cache::READ_AHEAD_PER_STREAM,
+            "an HTTP stream holds {held} bytes, but READ_AHEAD_PER_STREAM budgets {}",
             riven_core::cache::READ_AHEAD_PER_STREAM
         );
     }

@@ -101,6 +101,7 @@ fn release_stale_mount(path: &str) -> Result<()> {
 pub fn mount(
     mount_path: &str,
     vfs_layout: Arc<RwLock<VfsLibraryLayout>>,
+    library_revision: Arc<AtomicU64>,
     filesystem_settings_revision: Arc<AtomicU64>,
     stream_client: reqwest::Client,
     link_request_tx: mpsc::Sender<riven_core::stream_link::LinkRequest>,
@@ -133,6 +134,7 @@ pub fn mount(
 
     let fs = RivenFs::new(
         vfs_layout,
+        library_revision,
         filesystem_settings_revision,
         stream_client,
         link_request_tx,
@@ -153,7 +155,7 @@ pub fn mount(
         fuser::MountOption::AutoUnmount,
         fuser::MountOption::DefaultPermissions,
         // Cap one kernel request at 1 MiB. This is deliberately *below* the
-        // prefetcher's cache unit (8 MiB for HTTP sources): a request larger
+        // prefetcher's cache unit (32 MiB for HTTP sources): a request larger
         // than a unit would stall the reply while several units are fetched,
         // while smaller ones are served straight from cache once the unit
         // lands. Smaller still would only add avoidable FUSE round trips.

@@ -296,6 +296,7 @@ async fn main() -> Result<()> {
     let vfs_mount_manager = Arc::new(riven_api::vfs_mount::VfsMountManager::new(
         &vfs_mount_path,
         job_queue.vfs_layout.clone(),
+        job_queue.library_revision.clone(),
         job_queue.filesystem_settings_revision.clone(),
         stream_http_client.clone(),
         link_tx.clone(),
@@ -344,7 +345,7 @@ async fn main() -> Result<()> {
         riven_api::symlink_sync::SymlinkSyncConfig {
             filesystem_settings: job_queue.filesystem_settings.clone(),
             vfs_layout: job_queue.vfs_layout.clone(),
-            filesystem_settings_revision: job_queue.filesystem_settings_revision.clone(),
+            library_revision: job_queue.library_revision.clone(),
             cancel: cancel.clone(),
         },
     )));

@@ -245,9 +245,7 @@ pub async fn persist_season(
         return SeasonPersistOutcome::Partial;
     }
 
-    queue
-        .filesystem_settings_revision
-        .fetch_add(1, Ordering::SeqCst);
+    queue.library_revision.fetch_add(1, Ordering::SeqCst);
 
     let duration = start_time.elapsed();
     let display_title = format!("{} - {}", show.title, item.title);
@@ -423,9 +421,7 @@ pub async fn persist_show(
         return SeasonPersistOutcome::Partial;
     }
 
-    queue
-        .filesystem_settings_revision
-        .fetch_add(1, Ordering::SeqCst);
+    queue.library_revision.fetch_add(1, Ordering::SeqCst);
 
     let duration = start_time.elapsed();
     queue
