@@ -239,6 +239,11 @@ type DiscoveredStream {
 	rank: Int
 	fileSizeBytes: Int
 	isCached: Boolean!
+	"""
+	Debrid stores reporting this hash cached/downloaded (e.g. realdebrid).
+	Empty when uncached or provider unknown until download.
+	"""
+	cachedProviders: [String!]!
 	itemType: MediaItemType!
 	seasonNumber: Int
 	episodeNumber: Int

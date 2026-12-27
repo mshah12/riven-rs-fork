@@ -146,6 +146,9 @@ pub struct DiscoveredStream {
     pub rank: Option<i64>,
     pub file_size_bytes: Option<i64>,
     pub is_cached: bool,
+    /// Debrid stores reporting this hash cached/downloaded (e.g. realdebrid).
+    /// Empty when uncached or provider unknown until download.
+    pub cached_providers: Vec<String>,
     pub item_type: MediaItemType,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,

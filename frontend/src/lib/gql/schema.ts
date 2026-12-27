@@ -192,6 +192,7 @@ export type DiscoveredStream = {
   episodeNumber?: Maybe<Scalars['Int']['output']>;
   fileSizeBytes?: Maybe<Scalars['Int']['output']>;
   infoHash: Scalars['String']['output'];
+  cachedProviders: Array<Scalars['String']['output']>;
   isCached: Scalars['Boolean']['output'];
   itemType: MediaItemType;
   key: Scalars['String']['output'];

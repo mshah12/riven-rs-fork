@@ -52,6 +52,7 @@
         rank?: number | null;
         fileSizeBytes?: number | null;
         isCached: boolean;
+        cachedProviders?: string[];
         itemType: "MOVIE" | "SEASON" | "EPISODE";
         seasonNumber?: number | null;
         episodeNumber?: number | null;
@@ -61,6 +62,9 @@
      * Usenet releases carry a synthetic `nzb-` info hash (the same marker the
      * backend uses to route them); everything else is a torrent/debrid hash.
      */
+    function providerLabel(store: string) {
+        return store === "realdebrid" ? "Real-Debrid" : store === "premiumize" ? "Premiumize" : store === "torbox" ? "TorBox" : store;
+    }
     function isUsenet(infoHash: string) {
         return infoHash.startsWith("nzb-");
     }
@@ -79,6 +83,7 @@
             rank
             fileSizeBytes
             isCached
+            cachedProviders
             itemType
             seasonNumber
             episodeNumber
@@ -547,6 +552,12 @@
                                                                 ? "Cached"
                                                                 : "Uncached"}
                                                         </Badge>
+                                                        {#each stream.cachedProviders ?? [] as provider (provider)}
+                                                            <Badge class="border-transparent bg-emerald-500/15 text-emerald-300">Cached on {providerLabel(provider)}</Badge>
+                                                        {/each}
+                                                        {#if stream.isCached && !(stream.cachedProviders?.length)}
+                                                            <Badge variant="outline">Provider unknown</Badge>
+                                                        {/if}
                                                         {#if blacklistFor(stream)}
                                                             <Badge class="border-transparent bg-red-500/15 text-red-300">Blacklisted: {blacklistFor(stream)?.reason}{blacklistFor(stream)?.provider ? ` on ${blacklistFor(stream)?.provider}` : ""}{blacklistFor(stream)?.permanent ? " (permanent)" : blacklistFor(stream)?.expiresAt ? ` until ${blacklistFor(stream)?.expiresAt}` : ""}</Badge>
                                                         {/if}

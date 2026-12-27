@@ -348,6 +348,7 @@ pub async fn discover_streams(
             rank: candidate.rank,
             file_size_bytes: candidate.file_size_bytes.map(|v| v as i64),
             is_cached: false,
+            cached_providers: Vec::new(),
             item_type: target.item_type,
             season_number: target.season_number,
             episode_number: target.episode_number,
@@ -390,6 +391,7 @@ async fn apply_cache_status(registry: &PluginRegistry, streams: &mut [Discovered
         .await;
 
     let mut cached_hashes = HashSet::new();
+    let mut providers_by_hash: HashMap<String, Vec<String>> = HashMap::new();
     let mut file_sizes: HashMap<String, i64> = HashMap::new();
 
     for (_, result) in results {
@@ -404,6 +406,12 @@ async fn apply_cache_status(registry: &PluginRegistry, streams: &mut [Discovered
             ) {
                 let hash = cache_result.hash.to_lowercase();
                 cached_hashes.insert(hash.clone());
+                if !cache_result.store.is_empty() {
+                    let providers = providers_by_hash.entry(hash.clone()).or_default();
+                    if !providers.contains(&cache_result.store) {
+                        providers.push(cache_result.store.clone());
+                    }
+                }
                 let total_size = cache_result
                     .files
                     .iter()
@@ -421,6 +429,17 @@ async fn apply_cache_status(registry: &PluginRegistry, streams: &mut [Discovered
     for stream in streams {
         let hash = stream.info_hash.to_lowercase();
         stream.is_cached = cached_hashes.contains(&hash);
+        if let Some(providers) = providers_by_hash.get(&hash) {
+            let order = |s: &String| match s.as_str() {
+                "realdebrid" => 0,
+                "premiumize" => 1,
+                "torbox" => 2,
+                _ => 3,
+            };
+            let mut sorted = providers.clone();
+            sorted.sort_by_key(order);
+            stream.cached_providers = sorted;
+        }
         if stream.file_size_bytes.is_none() {
             stream.file_size_bytes = file_sizes.get(&hash).copied();
         }
