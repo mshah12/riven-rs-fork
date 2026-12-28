@@ -19,8 +19,9 @@ fn is_item_deleted_fk_error(err: &anyhow::Error) -> bool {
 }
 
 use super::helpers::{
-    episode_vfs_path, handle_bitrate_failure, is_persistable_video_file, looks_obfuscated,
-    matches_episode_lookup, parse_file_path, select_episode_files, select_movie_file,
+    EpisodeIdentityGate, episode_vfs_path, handle_bitrate_failure, is_persistable_video_file,
+    looks_obfuscated, matches_episode_lookup, parse_file_path, select_episode_files,
+    select_movie_file,
 };
 use crate::JobQueue;
 
@@ -58,6 +59,68 @@ pub(crate) fn metadata_from_show_context(ctx: &DownloadHierarchyContext) -> File
         year: ctx.show_year,
         rating: ctx.show_rating,
         is_anime: ctx.show_is_anime,
+    }
+}
+
+/// Build the inner-file identity gate for an episode/season/show persist
+/// from the resolved show identity. When no show title resolved, the gate
+/// is disabled rather than judging files against a season/episode title.
+pub(crate) fn episode_identity_gate(
+    item: &MediaItem,
+    hierarchy: &DownloadHierarchyContext,
+    settings: Option<&riven_rank::RankSettings>,
+    episode_titles: Vec<String>,
+) -> EpisodeIdentityGate {
+    let show_title = hierarchy
+        .show_title
+        .clone()
+        .or_else(|| (item.item_type == MediaItemType::Show).then(|| item.title.clone()));
+    if show_title.is_none() {
+        tracing::debug!(
+            id = item.id,
+            "inner-file identity gate disabled: no resolved show title"
+        );
+    }
+    let aliases = hierarchy
+        .show_aliases
+        .clone()
+        .or_else(|| item.aliases.clone())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    EpisodeIdentityGate::new(
+        show_title,
+        hierarchy
+            .show_country
+            .clone()
+            .or_else(|| item.country.clone()),
+        aliases,
+        settings,
+        episode_titles,
+    )
+}
+
+/// Drop pack members whose inner filename names a different show, before
+/// any episode matching or filesystem entry creation. Rejected members are
+/// simply absent from matching: a partial pack persists its good members,
+/// and a pack with no surviving members hits the caller's existing
+/// no-match blacklist + fall-through handling.
+pub(crate) fn retain_identity_ok(
+    files: &mut Vec<(&DownloadFile, riven_rank::ParsedData)>,
+    gate: &EpisodeIdentityGate,
+    id: i64,
+    info_hash: &str,
+) {
+    let before = files.len();
+    files.retain(|(file, _)| gate.allows(&file.filename));
+    let rejected = before - files.len();
+    if rejected > 0 {
+        tracing::warn!(
+            id,
+            info_hash,
+            rejected,
+            remaining = files.len(),
+            "inner-file identity gate rejected pack members naming a different show"
+        );
     }
 }
 

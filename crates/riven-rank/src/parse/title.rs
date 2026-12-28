@@ -474,7 +474,7 @@ pub(crate) fn extract_title(raw: &str) -> String {
 }
 
 /// Normalize a title for comparison (lowercase, no accents, no punctuation).
-pub(crate) fn normalize_title(title: &str) -> String {
+pub fn normalize_title(title: &str) -> String {
     let lower = title.to_lowercase();
     let no_accents = remove_accents(&lower);
     let replaced = no_accents.replace('&', " and ");

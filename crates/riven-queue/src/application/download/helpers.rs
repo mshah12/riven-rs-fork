@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use riven_core::types::DownloadFile;
 use riven_db::entities::{MediaItem, Stream};
@@ -115,6 +115,539 @@ pub fn parse_file_path(path: &str) -> riven_rank::ParsedData {
         merged.merge(riven_rank::parse(segment));
     }
     merged
+}
+
+/// Inner-file identity gate for episode persistence (Monster incident,
+/// Dec 28 2026).
+///
+/// The candidate-level title gate judges the *release* title; a pack whose
+/// release title passes (or lies) can still contain another show's files,
+/// and pack persist historically matched members by S/E number alone —
+/// Beheneko / My Little Monster episodes landed as Monster E1–E13 that way.
+/// This gate re-judges every inner filename at commit: a file that
+/// affirmatively names a different show than the item's show (or a known
+/// alias) is rejected before any filesystem entry is created, so the
+/// existing empty-match handling blacklists the stream and the download
+/// walk falls through to the next candidate. A partial pack keeps its
+/// correctly-named members and reports Partial as before.
+///
+/// Deliberately conservative in the other direction — a filename that makes
+/// no show claim is never rejected on identity grounds, because the release
+/// title already vouched for it:
+/// - obfuscated stems (`looks_obfuscated`, plus long hash-like single
+///   tokens) keep the existing NZB fallback behaviour;
+/// - numeric / generic names (`S01E01.mkv`, `01.mkv`, `NCOP01.mkv`,
+///   season/disc/category folders) carry no identity;
+/// - non-Latin titles parse to an empty normalized title, so native-script
+///   foreign naming passes;
+/// - a name that is exactly one of the show's episode titles
+///   (`Left.Behind.S01E14.mkv`, `01 - Herr Dr. Tenma.mkv`) is episode
+///   naming, not a show claim — but ancestors are still checked, so
+///   `Wrong.Show/Left.Behind.S01E14.mkv` is rejected.
+///
+/// A claim that does name a show passes when it matches the show title or a
+/// non-derivative alias under the same rules as the release gate
+/// (`riven_rank::title_matches`, including the one-word exact-match rule,
+/// country-tag stripping, and the profile's similarity threshold), or as a
+/// recognised inner-file short form: a contiguous/in-order subsequence of
+/// the title (`Kitchen Nightmares` for *Ramsay's Kitchen Nightmares*,
+/// `Frieren` for *Frieren: Beyond Journey's End*), a concatenation variant
+/// (`Formula1`, `911` for *9-1-1*), a full-title initialism (`AoT`, `DBZ`),
+/// a creator/franchise possessive prefix (`Marvels.Daredevil`,
+/// `Naoki.Urasawas.Monster`), or the title followed by an episode number
+/// and/or episode title
+/// (`Monster.13.Herr.Dr.Tenma`, `[Group] One Piece - 1085`). A country
+/// version tag that contradicts the show's country (`The.Office.US` for the
+/// GB show) rejects even when the bare title matches.
+///
+/// Known limits: a foreign title with no alias on file is indistinguishable
+/// from a wrong show and rejects (the alias list is the evidence); a
+/// same-title reboot distinguished only by year is left to the existing
+/// release-title year check; short random stems below the obfuscation
+/// heuristics reject.
+pub struct EpisodeIdentityGate {
+    show_title: Option<String>,
+    show_country: Option<String>,
+    aliases: HashMap<String, Vec<String>>,
+    settings: riven_rank::RankSettings,
+    /// Canonical token lists for the show title and each non-derivative
+    /// alias, for short-form matching.
+    targets: Vec<Vec<String>>,
+    /// Canonical token lists for every known episode title of the show.
+    episode_titles: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimVerdict {
+    /// Names this show (or an alias / short form of it).
+    Show,
+    /// Names only an episode of this show; ancestors may still claim.
+    EpisodeOnly,
+    /// Names a different show.
+    Mismatch,
+}
+
+impl EpisodeIdentityGate {
+    pub fn new(
+        show_title: Option<String>,
+        show_country: Option<String>,
+        aliases: HashMap<String, Vec<String>>,
+        settings: Option<&riven_rank::RankSettings>,
+        episode_titles: Vec<String>,
+    ) -> Self {
+        let show_title = show_title.filter(|t| !t.trim().is_empty());
+        let mut targets: Vec<Vec<String>> = Vec::new();
+        if let Some(title) = &show_title {
+            let show_tokens = canonical_tokens(title);
+            if !show_tokens.is_empty() {
+                targets.push(show_tokens.clone());
+            }
+            for alias in aliases.values().flatten() {
+                let alias_tokens = canonical_tokens(alias);
+                // Derivative aliases ("Top Gear: The Races" for Top Gear)
+                // are spin-off titles, not alternate names; mirror the
+                // release gate and never match against them.
+                let derivative = alias_tokens.len() > show_tokens.len()
+                    && alias_tokens.starts_with(&show_tokens);
+                if !alias_tokens.is_empty() && !derivative && !targets.contains(&alias_tokens) {
+                    targets.push(alias_tokens);
+                }
+            }
+        }
+        let mut episode_title_tokens: Vec<Vec<String>> = Vec::new();
+        for title in &episode_titles {
+            let tokens = canonical_tokens(title);
+            if !tokens.is_empty() && !episode_title_tokens.contains(&tokens) {
+                episode_title_tokens.push(tokens);
+            }
+        }
+        Self {
+            show_title,
+            show_country,
+            aliases,
+            settings: settings.cloned().unwrap_or_default(),
+            targets,
+            episode_titles: episode_title_tokens,
+        }
+    }
+
+    /// Whether `filename` (a pack member path) may be persisted for this
+    /// show. See the struct docs for the exact rules.
+    pub fn allows(&self, filename: &str) -> bool {
+        let Some(show_title) = &self.show_title else {
+            // No resolved show identity to judge against; never guess from
+            // a season/episode title.
+            return true;
+        };
+        // Basename first: it is the strongest claim. Only when it makes no
+        // show claim (numeric, obfuscated, episode-title-only, ...) do
+        // ancestor folders get a say, nearest first — that is how
+        // `Wrong.Show.S01/S01E01.mkv` is caught while
+        // `Collection/Monster.S01E01.mkv` and `Monster/01.mkv` pass.
+        for segment in filename
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if looks_obfuscated(segment) {
+                continue;
+            }
+            let parsed = riven_rank::parse(segment);
+            let claim: Vec<String> = parsed
+                .normalized_title
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            if is_no_claim(&claim) {
+                continue;
+            }
+            if self.country_tag_mismatch(&parsed, &claim) {
+                tracing::warn!(
+                    filename,
+                    claim = %claim.join(" "),
+                    show_title,
+                    parsed_country = ?parsed.country,
+                    show_country = ?self.show_country,
+                    "episode file rejected: inner filename country tag is for a different version of the show"
+                );
+                return false;
+            }
+            match self.claim_verdict(&parsed, &claim) {
+                ClaimVerdict::Show => return true,
+                ClaimVerdict::EpisodeOnly => continue,
+                ClaimVerdict::Mismatch => {
+                    tracing::warn!(
+                        filename,
+                        claim = %claim.join(" "),
+                        show_title,
+                        "episode file rejected: inner filename names a different show"
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// A trailing country code in the claim (`the office us`) that
+    /// contradicts the show's own country names a different regional
+    /// version, even when the bare title matches. Tags after the S/E
+    /// marker never reach the claim, so release-region tags are untouched;
+    /// anime/subbed naming is exempt, mirroring scrape-time validation.
+    fn country_tag_mismatch(&self, parsed: &riven_rank::ParsedData, claim: &[String]) -> bool {
+        if parsed.anime || parsed.subbed {
+            return false;
+        }
+        let (Some(parsed_country), Some(show_country)) =
+            (parsed.country.as_deref(), self.show_country.as_deref())
+        else {
+            return false;
+        };
+        !riven_rank::countries_match(parsed_country, show_country)
+            && claim
+                .last()
+                .is_some_and(|last| last.eq_ignore_ascii_case(parsed_country))
+    }
+
+    fn claim_verdict(&self, parsed: &riven_rank::ParsedData, claim: &[String]) -> ClaimVerdict {
+        let Some(show_title) = &self.show_title else {
+            return ClaimVerdict::Show;
+        };
+        // Same rules as the release-title gate, profile threshold included.
+        if riven_rank::title_matches(
+            parsed,
+            show_title,
+            self.show_country.as_deref(),
+            &self.aliases,
+            &self.settings,
+        ) {
+            return ClaimVerdict::Show;
+        }
+
+        // Inner-file variants: strip a leading/trailing episode number
+        // (`01 - Herr Dr. Tenma`, `One Piece - 1085`, `Monster - 01v2`).
+        let mut variants: Vec<Vec<String>> = vec![claim.to_vec()];
+        let strip_leading: Vec<String> = claim
+            .iter()
+            .skip_while(|t| is_numericish(t))
+            .cloned()
+            .collect();
+        let strip_trailing: Vec<String> = claim
+            .iter()
+            .rev()
+            .skip_while(|t| is_numericish(t))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for variant in [strip_leading, strip_trailing] {
+            if !variant.is_empty() && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+        let canonical_variants: Vec<Vec<String>> = variants
+            .iter()
+            .map(|v| canonical_tokens(&v.join(" ")))
+            .filter(|v| !v.is_empty())
+            .collect();
+
+        for candidate in &canonical_variants {
+            if self.matches_show_short_form(candidate) {
+                return ClaimVerdict::Show;
+            }
+        }
+        for candidate in &canonical_variants {
+            if self.episode_titles.contains(candidate) {
+                return ClaimVerdict::EpisodeOnly;
+            }
+        }
+        ClaimVerdict::Mismatch
+    }
+
+    fn matches_show_short_form(&self, candidate: &[String]) -> bool {
+        self.targets.iter().any(|target| {
+            candidate == target
+                || candidate.concat() == target.concat()
+                || is_short_form(candidate, target)
+                || is_initialism(candidate, target)
+                || is_possessive_prefixed(candidate, target)
+                || self.title_plus_episode(candidate, target)
+        })
+    }
+
+    /// `Monster 13 Herr Dr Tenma` / `Monster Herr Dr Tenma`: the exact
+    /// title, then an optional episode number, then an episode title (or
+    /// nothing but numbers). The exact-prefix requirement is what keeps
+    /// `My Little Monster 13` and `Monster Hunter 13` rejected for Monster.
+    fn title_plus_episode(&self, candidate: &[String], target: &[String]) -> bool {
+        let Some(rest) = candidate.strip_prefix(target) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        if rest.iter().all(|t| is_numericish(t)) {
+            return true;
+        }
+        if self.episode_titles.iter().any(|ep| ep == rest) {
+            return true;
+        }
+        is_numericish(&rest[0])
+            && self
+                .episode_titles
+                .iter()
+                .any(|ep| ep.as_slice() == &rest[1..])
+    }
+}
+
+/// Tokens for identity comparison: the rank crate's title normalization
+/// (lowercase, accents folded, punctuation and years dropped), with
+/// letter/digit runs split (`formula1` -> `formula 1`), number words as
+/// digits (`one` -> `1`), and `part`/`pt`/`no` before a number dropped so
+/// `Wedding Part 2` and `Wedding (2)` compare equal.
+fn canonical_tokens(text: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for word in riven_rank::normalize_title(text).split_whitespace() {
+        let mut run = String::new();
+        let mut run_is_digit: Option<bool> = None;
+        for ch in word.chars() {
+            let is_digit = ch.is_ascii_digit();
+            if run_is_digit.is_some_and(|d| d != is_digit) {
+                tokens.push(std::mem::take(&mut run));
+            }
+            run_is_digit = Some(is_digit);
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            tokens.push(run);
+        }
+    }
+    let tokens: Vec<String> = tokens
+        .into_iter()
+        .map(|t| match t.as_str() {
+            "one" => "1".to_string(),
+            "two" => "2".to_string(),
+            "three" => "3".to_string(),
+            "four" => "4".to_string(),
+            "five" => "5".to_string(),
+            "six" => "6".to_string(),
+            "seven" => "7".to_string(),
+            "eight" => "8".to_string(),
+            "nine" => "9".to_string(),
+            "ten" => "10".to_string(),
+            "eleven" => "11".to_string(),
+            "twelve" => "12".to_string(),
+            _ => t,
+        })
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            !(matches!(t.as_str(), "part" | "pt" | "no")
+                && tokens.get(i + 1).is_some_and(|next| is_numericish(next)))
+        })
+        .map(|(_, t)| t.clone())
+        .collect()
+}
+
+/// Episode-number-shaped token: `13`, `01v2`, `e13`, `ep13`.
+fn is_numericish(token: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if digits(token) {
+        return true;
+    }
+    if let Some((num, version)) = token.split_once('v') {
+        return digits(num) && digits(version);
+    }
+    ["ep", "e"]
+        .iter()
+        .any(|prefix| token.strip_prefix(prefix).is_some_and(digits))
+}
+
+fn is_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "the"
+            | "a"
+            | "an"
+            | "of"
+            | "and"
+            | "to"
+            | "in"
+            | "on"
+            | "for"
+            | "with"
+            | "at"
+            | "by"
+            | "no"
+    )
+}
+
+/// A claim token that carries no show identity on its own: numbering,
+/// packaging, category/language/source folders, release tags.
+fn is_generic_token(token: &str) -> bool {
+    if is_numericish(token) {
+        return true;
+    }
+    let stem: String = token.chars().filter(|c| !c.is_ascii_digit()).collect();
+    matches!(
+        stem.as_str(),
+        "episode"
+            | "ep"
+            | "e"
+            | "s"
+            | "se"
+            | "part"
+            | "pt"
+            | "season"
+            | "disc"
+            | "disk"
+            | "cd"
+            | "dvd"
+            | "bd"
+            | "vol"
+            | "volume"
+            | "complete"
+            | "collection"
+            | "extras"
+            | "extra"
+            | "special"
+            | "specials"
+            | "ova"
+            | "oad"
+            | "ona"
+            | "op"
+            | "ed"
+            | "ncop"
+            | "nced"
+            | "nc"
+            | "sp"
+            | "trailer"
+            | "sample"
+            | "proper"
+            | "repack"
+            | "internal"
+            | "limited"
+            | "bluray"
+            | "web"
+            | "hdtv"
+            | "remux"
+            | "uhd"
+            | "hd"
+            | "sd"
+            | "tv"
+            | "movie"
+            | "film"
+            | "series"
+            | "show"
+            | "shows"
+            | "anime"
+            | "downloads"
+            | "download"
+            | "video"
+            | "videos"
+            | "media"
+            | "library"
+            | "english"
+            | "japanese"
+            | "dual"
+            | "audio"
+            | "dubbed"
+            | "subbed"
+            | "multi"
+            | "german"
+            | "french"
+            | "spanish"
+            | "italian"
+            | "korean"
+            | "chinese"
+            | "hindi"
+            | "netflix"
+            | "amazon"
+            | "hulu"
+            | "disney"
+            | "hbo"
+            | "max"
+            | "apple"
+            | "paramount"
+            | "peacock"
+            | "crunchyroll"
+            | "funimation"
+            | "hidive"
+    ) || is_stopword(token)
+}
+
+/// Whether a parsed claim makes no show-identity claim at all: empty
+/// (including non-Latin titles, which normalize away), all generic /
+/// numeric tokens, or a single long hash-like token.
+fn is_no_claim(claim: &[String]) -> bool {
+    if claim.is_empty() || claim.iter().all(|t| is_generic_token(t)) {
+        return true;
+    }
+    if claim.len() == 1 {
+        let token = &claim[0];
+        let digit_count = token.bytes().filter(|b| b.is_ascii_digit()).count();
+        let has_letter = token.chars().any(|c| c.is_alphabetic());
+        let hex_like = token.bytes().all(|b| b.is_ascii_hexdigit());
+        if token.len() >= 12 && has_letter && digit_count > 0 && (hex_like || digit_count >= 3) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_subsequence(needle: &[String], haystack: &[String]) -> bool {
+    let mut rest = haystack.iter();
+    needle
+        .iter()
+        .all(|want| rest.by_ref().any(|candidate| candidate == want))
+}
+
+/// Inner-file short form: the claim's tokens appear in order inside the
+/// title (`kitchen nightmares` in `ramsays kitchen nightmares`, `law order`
+/// in `law and order`, `frieren` in `frieren beyond journeys end`). The
+/// claim must carry real identity — a lone short token (`top` for Top Gear)
+/// or stopwords alone prove nothing. Note the direction: a claim *longer*
+/// than the title is never a short form, which is exactly the Monster
+/// incident shape (`my little monster` for Monster).
+fn is_short_form(candidate: &[String], target: &[String]) -> bool {
+    candidate.len() < target.len()
+        && is_subsequence(candidate, target)
+        && candidate.concat().len() >= 4
+        && !(candidate.len() == 1 && candidate[0].len() < 4)
+        && candidate
+            .iter()
+            .any(|t| !is_stopword(t) && !is_generic_token(t) && t.len() >= 3)
+}
+
+/// Creator/franchise possessive prefix: `marvels daredevil`,
+/// `naoki urasawas monster`. The claim must end with the exact title and
+/// the token before it must be possessive-shaped, with at most three
+/// prefix tokens — `my little monster` and the Beheneko title (prefix
+/// tokens `ranked`, ten of them) stay rejected for Monster.
+fn is_possessive_prefixed(candidate: &[String], target: &[String]) -> bool {
+    if candidate.len() <= target.len() || !candidate.ends_with(target) {
+        return false;
+    }
+    let prefix = &candidate[..candidate.len() - target.len()];
+    prefix.len() <= 3
+        && prefix
+            .last()
+            .is_some_and(|t| t.len() >= 3 && t.ends_with('s') && !is_generic_token(t))
+}
+
+/// Full-title initialism: `aot` for Attack on Titan, `dbz` for Dragon
+/// Ball Z. Partial initialisms (`svu`) need an alias, as at release level.
+fn is_initialism(candidate: &[String], target: &[String]) -> bool {
+    if candidate.len() != 1 || candidate[0].len() < 3 || target.len() < 3 {
+        return false;
+    }
+    let initials: String = target.iter().filter_map(|t| t.chars().next()).collect();
+    initials == candidate[0]
 }
 
 /// Build the VFS path for an episode file.
@@ -395,13 +928,14 @@ pub fn select_movie_file<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        episode_vfs_path, is_persistable_video_file, is_sample_file, matches_episode_lookup,
-        parse_file_path, select_episode_files, select_movie_file,
+        EpisodeIdentityGate, episode_vfs_path, is_persistable_video_file, is_sample_file,
+        matches_episode_lookup, parse_file_path, select_episode_files, select_movie_file,
     };
     use crate::application::download::candidates::tests::media_item;
     use crate::discovery::ShowEpisode;
     use riven_core::types::DownloadFile;
     use riven_db::entities::MediaItem;
+    use std::collections::HashMap;
 
     #[test]
     fn episode_lookup_matches_season_episode_or_absolute() {
@@ -609,5 +1143,204 @@ mod tests {
             65_000,
         )];
         assert!(pick("Dune: Part Two", 2024, &plain).is_some());
+    }
+
+    fn identity_gate(
+        show: &str,
+        country: Option<&str>,
+        aliases: &[(&str, &str)],
+        episode_titles: &[&str],
+    ) -> EpisodeIdentityGate {
+        let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
+        for (lang, alias) in aliases {
+            alias_map
+                .entry((*lang).to_string())
+                .or_default()
+                .push((*alias).to_string());
+        }
+        EpisodeIdentityGate::new(
+            Some(show.to_string()),
+            country.map(str::to_string),
+            alias_map,
+            None,
+            episode_titles.iter().map(|t| (*t).to_string()).collect(),
+        )
+    }
+
+    #[test]
+    fn inner_gate_rejects_monster_incident_pack_members() {
+        // Dec 28 2026: wrong-show episodes landed as Monster E1-E13 because
+        // pack persist matched inner files by S/E number alone.
+        let gate = identity_gate("Monster", None, &[], &["Herr Dr. Tenma", "Left Behind"]);
+        for raw in [
+            "Beheneko.The.Elf.Girls.Cat.is.Secretly.an.S.Ranked.Monster.S01E01.1080p.BluRay.Remux.AVC.Dual-Audio.FLAC.2.0-Headpatter.mkv",
+            "My.Little.Monster.S01E13.1080p.Blu-ray.Remux.AVC.FLAC.2.0-koala.mkv",
+            "The.Monster.2004.S01E01.1080p.BluRay.x264-Kitsune.mkv",
+            "Monster.Hunter.S01E01.1080p.WEB-DL.mkv",
+            // Folder claims count when the file itself is bare, and an
+            // explicit wrong-show basename beats a correct folder.
+            "Beheneko.The.Elf.Girls.Cat.is.Secretly.an.S.Ranked.Monster.S01/S01E01.mkv",
+            "Monster/My.Little.Monster.S01E13.1080p.mkv",
+            "My.Little.Monster/Left.Behind.S01E14.mkv",
+        ] {
+            assert!(!gate.allows(raw), "{raw} must be rejected for Monster");
+        }
+        for raw in [
+            "Monster.2004.S01E14.Left.Behind.1080p.BluRay.DUAL.FLAC.2.0.x264-Kitsune.mkv",
+            "Monster.S01E01.1080p.mkv",
+            "[Erai-raws] Monster - 01 [1080p].mkv",
+            "[Group] Monster - 01v2 [1080p].mkv",
+            "Monster.13.Herr.Dr.Tenma.1080p.mkv",
+            "Monster/Season 01/Monster.S01E01.mkv",
+            "Monster (2004)/Season 01/S01E01.mkv",
+            "Collection/Monster.S01E01.mkv",
+        ] {
+            assert!(gate.allows(raw), "{raw} must be accepted for Monster");
+        }
+    }
+
+    #[test]
+    fn inner_gate_preserves_alias_and_foreign_naming() {
+        let frieren = identity_gate(
+            "Frieren: Beyond Journey's End",
+            None,
+            &[("jpn", "Sousou no Frieren")],
+            &[],
+        );
+        assert!(frieren.allows("[SubsPlease] Sousou no Frieren - 01 (1080p) [ABCDEF12].mkv"));
+        assert!(frieren.allows("Sousou.no.Frieren.S01E01.1080p.mkv"));
+        // Short form of the canonical title, and native-script naming
+        // (parses to no claim) both pass.
+        assert!(frieren.allows("Frieren.S01E01.1080p.mkv"));
+        assert!(frieren.allows("葬送のフリーレン.S01E01.mkv"));
+
+        let monster = identity_gate("Monster", None, &[("jpn", "Monsutaa")], &[]);
+        assert!(monster.allows("[Kitsune] Monsutaa - 01.mkv"));
+
+        // Genuine foreign alias passes; derivative alias does not.
+        let top_gear = identity_gate(
+            "Top Gear",
+            Some("gbr"),
+            &[("hun", "Csúcsmodellek"), ("eng", "Top Gear: The Races")],
+            &[],
+        );
+        assert!(top_gear.allows("Csucsmodellek.S01E01.1080p.WEB-DL.mkv"));
+        assert!(!top_gear.allows("Top.Gear.The.Races.S01E01.1080p.WEB-DL.mkv"));
+        assert!(!top_gear.allows("Top.Gear.France.S09E01.1080p.WEB.H264.mkv"));
+
+        // A foreign title with no alias on file is indistinguishable from
+        // a wrong show and rejects; with the alias it passes.
+        let aot = identity_gate("Attack on Titan", None, &[], &[]);
+        assert!(!aot.allows("Shingeki.no.Kyojin.S04E01.1080p.mkv"));
+        let aot_aliased = identity_gate(
+            "Attack on Titan",
+            None,
+            &[("jpn", "Shingeki no Kyojin")],
+            &[],
+        );
+        assert!(aot_aliased.allows("Shingeki.no.Kyojin.S04E01.1080p.mkv"));
+    }
+
+    #[test]
+    fn inner_gate_passes_no_claim_and_obfuscated_names() {
+        let gate = identity_gate("Monster", None, &[], &["Herr Dr. Tenma", "Left Behind"]);
+        for raw in [
+            "S01E01.mkv",
+            "01.mkv",
+            "E01.mkv",
+            "Episode.01.mkv",
+            "NCOP01.mkv",
+            "SP01.mkv",
+            "OVA01.mkv",
+            "Season 01/S01E01.mkv",
+            "Anime/Monster/01.mkv",
+            // Episode-title-only naming.
+            "Left.Behind.S01E14.mkv",
+            "Herr.Dr.Tenma.S01E01.mkv",
+            "01 - Herr Dr. Tenma.mkv",
+            // Obfuscated stems keep the release-title fallback.
+            "VfYc6l3ibzTHwlPkvX1hocwymwUNt6yt.mkv",
+            "d41d8cd98f00b204e9800998ecf8427e.mkv",
+            "abc.xyz.something.mkv",
+            "a1b2c3d4e5f6a7b8.mkv",
+        ] {
+            assert!(gate.allows(raw), "{raw} makes no show claim and must pass");
+        }
+        // ...but an obfuscated file inside a wrong-show folder is caught
+        // by the folder claim.
+        assert!(!gate.allows("My.Little.Monster.S01/VfYc6l3ibzTHwlPkvX1hocwymwUNt6yt.mkv"));
+    }
+
+    #[test]
+    fn inner_gate_accepts_short_forms_and_country_tags() {
+        let ramsay = identity_gate("Ramsay's Kitchen Nightmares", Some("gbr"), &[], &[]);
+        assert!(ramsay.allows("Kitchen.Nightmares.S05E04.1080p.mkv"));
+        assert!(
+            ramsay.allows(
+                "Ramsays.Kitchen.Nightmares.S05E04.La.Parra.de.Burriana.Revisited.576p.mkv"
+            )
+        );
+
+        let office_gb = identity_gate("The Office", Some("gbr"), &[], &[]);
+        assert!(office_gb.allows("Office.S01E01.1080p.mkv"));
+        assert!(office_gb.allows("The.Office.UK.S01E01.1080p.mkv"));
+        // US version tag against the GB show rejects despite the title.
+        assert!(!office_gb.allows("The.Office.US.S01E01.Pilot.1080p.mkv"));
+
+        let kitchen_us = identity_gate("Kitchen Nightmares", Some("usa"), &[], &[]);
+        assert!(kitchen_us.allows("Kitchen.Nightmares.US.S09E11.Simmer.Down.1080p.mkv"));
+
+        let top_gear = identity_gate("Top Gear", Some("gbr"), &[], &[]);
+        assert!(top_gear.allows("Top.Gear.UK.S09E01.1080p.WEB.H264.mkv"));
+
+        let law = identity_gate("Law & Order", None, &[], &[]);
+        assert!(law.allows("Law.Order.S01E01.1080p.mkv"));
+        assert!(law.allows("Law.and.Order.S01E01.1080p.mkv"));
+
+        let f1 = identity_gate("FIA Formula One World Championship", None, &[], &[]);
+        assert!(f1.allows("Formula1.2020.Bahrein.GP.Qualifying.MULTi.1080p.WEB-DL.mkv"));
+
+        let nine = identity_gate("9-1-1", None, &[], &[]);
+        assert!(nine.allows("911.S01E01.1080p.mkv"));
+        assert!(nine.allows("9.1.1.S01E01.1080p.mkv"));
+
+        let aot = identity_gate("Attack on Titan", None, &[], &[]);
+        assert!(aot.allows("AoT.S04E01.1080p.mkv"));
+        let dbz = identity_gate("Dragon Ball Z", None, &[], &[]);
+        assert!(dbz.allows("DBZ.E001.1080p.mkv"));
+
+        let one_piece = identity_gate("One Piece", None, &[], &[]);
+        assert!(one_piece.allows("[Group] One Piece - 1085 [1080p].mkv"));
+
+        // Creator/franchise possessive prefixes pass even for one-word
+        // titles; the incident titles do not have this shape.
+        let daredevil = identity_gate("Daredevil", None, &[], &[]);
+        assert!(daredevil.allows("Marvels.Daredevil.S01E01.1080p.WEB-DL.mkv"));
+        let monster = identity_gate("Monster", None, &[], &[]);
+        assert!(monster.allows("Naoki.Urasawas.Monster.S01E01.1080p.mkv"));
+        assert!(!monster.allows("My.Little.Monster.S01E13.1080p.mkv"));
+    }
+
+    #[test]
+    fn inner_gate_respects_profile_threshold_and_disabled_state() {
+        // A profile that lowered title similarity keeps its fuzzy matches
+        // at persist time; the default threshold rejects this claim.
+        let mut settings = riven_rank::RankSettings::default();
+        settings.options.title_similarity = 0.5;
+        let lenient = EpisodeIdentityGate::new(
+            Some("Ramsay's Kitchen Nightmares".to_string()),
+            None,
+            HashMap::new(),
+            Some(&settings),
+            vec![],
+        );
+        assert!(lenient.allows("Ramsay.Kitchen.S05E04.1080p.mkv"));
+        let strict = identity_gate("Ramsay's Kitchen Nightmares", None, &[], &[]);
+        assert!(!strict.allows("Ramsay.Kitchen.S05E04.1080p.mkv"));
+
+        // No resolved show title: gate disabled, never judge against a
+        // season/episode title.
+        let disabled = EpisodeIdentityGate::new(None, None, HashMap::new(), None, vec![]);
+        assert!(disabled.allows("My.Little.Monster.S01E13.1080p.mkv"));
     }
 }

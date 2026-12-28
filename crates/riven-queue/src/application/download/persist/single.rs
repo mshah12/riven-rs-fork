@@ -164,6 +164,7 @@ pub async fn persist_episode(
     resolution: Option<&str>,
     profile: Option<&str>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
+    settings: Option<&riven_rank::RankSettings>,
 ) -> bool {
     let id = item.id;
 
@@ -202,7 +203,7 @@ pub async fn persist_episode(
         "persisting episode"
     );
 
-    let playable_videos: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
+    let mut playable_videos: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
         .files
         .iter()
         .filter(|f| is_persistable_video_file(&f.filename))
@@ -217,6 +218,21 @@ pub async fn persist_episode(
         Some(show_id) => crate::context::load_show_episodes(id, show_id).await,
         None => vec![],
     };
+
+    // Inner-file identity gate: the candidate may be a pack whose release
+    // title passed for this show while its members belong to another.
+    // Obfuscated names pass through to the fallback below as before.
+    let gate = episode_identity_gate(
+        item,
+        hierarchy,
+        settings,
+        show_episodes
+            .iter()
+            .map(|e| e.title.clone())
+            .chain(std::iter::once(item.title.clone()))
+            .collect(),
+    );
+    retain_identity_ok(&mut playable_videos, &gate, id, info_hash);
     let mut matched: Vec<(&DownloadFile, riven_rank::ParsedData)> = playable_videos
         .iter()
         .filter(|(f, p)| {

@@ -42,7 +42,7 @@ use patterns::{
     RE_UNRATED, RE_UPSCALED, RE_UPSCALED_AI, RE_UPSCALED_SPECIFIC, RE_VOLUME, RE_YEAR,
     RE_YEAR_RANGE, RE_YEAR_RANGE_SHORT,
 };
-pub(crate) use title::normalize_title;
+pub use title::normalize_title;
 use title::{extract_title, normalize_edition};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

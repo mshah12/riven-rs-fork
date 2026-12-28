@@ -15,6 +15,7 @@ pub async fn persist_season(
     stream_id: Option<i64>,
     raw_title: &str,
     profile: Option<&str>,
+    settings: Option<&riven_rank::RankSettings>,
 ) -> SeasonPersistOutcome {
     let id = item.id;
 
@@ -66,7 +67,7 @@ pub async fn persist_season(
     let library_profiles_json = library_profiles.into_json();
     drop(filesystem_settings);
 
-    let parsed_video_files: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
+    let mut parsed_video_files: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
         .files
         .iter()
         .filter(|f| is_persistable_video_file(&f.filename))
@@ -78,6 +79,20 @@ pub async fn persist_season(
     // episode whatever its number says: packs are often numbered in a
     // different order (or season) than TVDB.
     let show_episodes = crate::context::load_show_episodes(id, show_id).await;
+
+    // Inner-file identity gate: a member naming a different show never
+    // reaches episode matching, however well its S/E number fits.
+    let gate = episode_identity_gate(
+        item,
+        hierarchy,
+        settings,
+        show_episodes
+            .iter()
+            .map(|e| e.title.clone())
+            .chain(episodes.iter().map(|e| e.title.clone()))
+            .collect(),
+    );
+    retain_identity_ok(&mut parsed_video_files, &gate, id, info_hash);
     let named_owner: Vec<Option<i64>> = parsed_video_files
         .iter()
         .map(|(f, _)| {
@@ -291,6 +306,7 @@ pub async fn persist_show(
     start_time: Instant,
     stream_id: Option<i64>,
     profile: Option<&str>,
+    settings: Option<&riven_rank::RankSettings>,
 ) -> SeasonPersistOutcome {
     let id = item.id;
 
@@ -310,7 +326,7 @@ pub async fn persist_show(
     let library_profiles_json = library_profiles.into_json();
     drop(filesystem_settings);
 
-    let parsed_video_files: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
+    let mut parsed_video_files: Vec<(&DownloadFile, riven_rank::ParsedData)> = dl
         .files
         .iter()
         .filter(|f| is_persistable_video_file(&f.filename))
@@ -329,6 +345,15 @@ pub async fn persist_show(
 
     let mut completed_episode_ids: Vec<i64> = Vec::new();
     let show_episodes = crate::context::load_show_episodes(id, id).await;
+
+    // Inner-file identity gate, as in `persist_season`.
+    let gate = episode_identity_gate(
+        item,
+        hierarchy,
+        settings,
+        show_episodes.iter().map(|e| e.title.clone()).collect(),
+    );
+    retain_identity_ok(&mut parsed_video_files, &gate, id, info_hash);
 
     // One query for every season's episodes rather than one per season.
     let season_ids: Vec<i64> = seasons.iter().map(|season| season.id).collect();

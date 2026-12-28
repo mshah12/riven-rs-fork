@@ -699,6 +699,9 @@ async fn run_preferred_stream(
             start_time,
             hierarchy,
             None,
+            // Manual pick: no profile settings loaded on this path, so the
+            // inner-file identity gate uses the default similarity threshold.
+            None,
         )
         .await
         {
@@ -948,6 +951,7 @@ async fn run_downloads(
                         start_time,
                         hierarchy,
                         Some(bitrate_limits),
+                        Some(profile_settings),
                     )
                     .await
                     {

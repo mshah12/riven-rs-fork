@@ -69,10 +69,11 @@ pub async fn attempt_download(
     walk_id: &str, provider: Option<&str>, id: i64, queue: &JobQueue, stream: &Stream,
     stores: Vec<CachedStoreEntry>, profile: Option<&str>, start_time: Instant,
     hierarchy: Option<&DownloadHierarchyContext>, bitrate: Option<riven_core::downloader::BitrateLimits>,
+    settings: Option<&riven_rank::RankSettings>,
 ) -> DownloadAttemptOutcome {
     let detail = stream_raw_title(stream).to_owned();
     let hash = stream.info_hash.clone();
-    let outcome = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate).await;
+    let outcome = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate, settings).await;
     let kind = match outcome {
         DownloadAttemptOutcome::Succeeded|DownloadAttemptOutcome::Progressed|DownloadAttemptOutcome::TerminalHandled => repo::KIND_ATTEMPT_SUCCEEDED,
         DownloadAttemptOutcome::Failed => repo::KIND_ATTEMPT_FAILED,
@@ -92,6 +93,7 @@ async fn attempt_download_inner(
     start_time: Instant,
     hierarchy: Option<&DownloadHierarchyContext>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
+    settings: Option<&riven_rank::RankSettings>,
 ) -> DownloadAttemptOutcome {
     let info_hash = &stream.info_hash;
     let stream_id = Some(stream.id);
@@ -316,6 +318,7 @@ async fn attempt_download_inner(
                 resolution_ref,
                 profile,
                 bitrate,
+                settings,
             )
             .await
             {
@@ -347,6 +350,7 @@ async fn attempt_download_inner(
                 stream_id,
                 raw_title,
                 profile,
+                settings,
             )
             .await
             {
@@ -389,6 +393,7 @@ async fn attempt_download_inner(
                 start_time,
                 stream_id,
                 profile,
+                settings,
             )
             .await
             {
