@@ -165,9 +165,24 @@ fn best_title_ratio(
     aliases: &HashMap<String, Vec<String>>,
 ) -> f64 {
     let normalized_query = crate::parse::normalize_title(correct_title);
-    let mut best_ratio = lev_ratio(&data.normalized_title, &normalized_query);
+    // One-word titles are exact-match only (Monster incident, Dec 28 2026):
+    // contains_words_in_order would score "beheneko ... ranked monster" and
+    // "my little monster" as a perfect match for "monster" because the query
+    // word is last. Extra leading words mean a different title when the
+    // query has no other words to anchor identity. Exact title, exact
+    // alias, or country-tag-stripped exact title still pass below.
+    let single_word_query = normalized_query.split_whitespace().count() == 1;
+    let mut best_ratio = if single_word_query {
+        if data.normalized_title == normalized_query {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        lev_ratio(&data.normalized_title, &normalized_query)
+    };
 
-    if contains_words_in_order(&data.normalized_title, &normalized_query) {
+    if !single_word_query && contains_words_in_order(&data.normalized_title, &normalized_query) {
         best_ratio = best_ratio.max(1.0);
     }
 
@@ -201,7 +216,13 @@ fn best_title_ratio(
         if is_derivative_alias(&normalized_alias, &normalized_query) {
             continue;
         }
-        best_ratio = best_ratio.max(lev_ratio(&data.normalized_title, &normalized_alias));
+        if single_word_query {
+            if data.normalized_title == normalized_alias {
+                best_ratio = 1.0;
+            }
+        } else {
+            best_ratio = best_ratio.max(lev_ratio(&data.normalized_title, &normalized_alias));
+        }
     }
 
     best_ratio
@@ -597,5 +618,27 @@ mod tests {
             &aliases,
             &settings
         ));
+    }
+
+    #[test]
+    fn one_word_title_rejects_extra_leading_words() {
+        // Monster incident Dec 28 2026: Beheneko / My Little Monster
+        // episodes landed for Monster (2004) because the one-word query
+        // was the last word of a longer, different title.
+        let settings = RankSettings::default();
+        let aliases = HashMap::new();
+        for raw in [
+            "Beheneko.The.Elf.Girls.Cat.is.Secretly.an.S.Ranked.Monster.S01E01.1080p.BluRay.Remux.AVC.Dual-Audio.FLAC.2.0-Headpatter.mkv",
+            "My.Little.Monster.S01E13.1080p.Blu-ray.Remux.AVC.FLAC.2.0-koala.mkv",
+            "The.Monster.2004.S01E01.1080p.BluRay.x264-Kitsune.mkv",
+        ] {
+            assert!(!title_matches(&parse(raw), "Monster", None, &aliases, &settings), "{raw}");
+        }
+        assert!(title_matches(
+            &parse("Monster.2004.S01E14.Left.Behind.1080p.BluRay.DUAL.FLAC.2.0.x264-Kitsune.mkv"),
+            "Monster", None, &aliases, &settings
+        ));
+        // Multi-word subsequence tolerance (Initial D) is unaffected.
+        assert!(contains_words_in_order("new initial d legend racer", "initial d legend racer"));
     }
 }
