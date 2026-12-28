@@ -77,7 +77,7 @@ apalis-redis = "1"
 apalis-board-api = { version = "1", features = ["axum", "ui"] }
 
 # FUSE
-fuser = "0.18"
+fuser = "0.19"
 
 # Logging
 tracing = "0.1"
