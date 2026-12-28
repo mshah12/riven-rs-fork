@@ -122,7 +122,7 @@ cbc = "0.2"
 # (`bufpool`) to route around that; mimalloc's thread-local free lists do the
 # same job for every allocation in the process rather than the two that module
 # covered, so the free list is gone.
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 
 
 [profile.release]
