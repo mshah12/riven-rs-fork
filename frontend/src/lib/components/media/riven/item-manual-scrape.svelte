@@ -6,6 +6,8 @@
     import { toast } from "svelte-sonner";
     import type { Snippet } from "svelte";
     import * as Dialog from "#lib/components/ui/dialog/index.js";
+    import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.js";
+    import ChevronDown from "@lucide/svelte/icons/chevron-down";
     import { Button } from "#lib/components/ui/button/index.js";
     import { Label } from "#lib/components/ui/label/index.js";
     import { Badge } from "#lib/components/ui/badge/index.js";
@@ -123,6 +125,8 @@
     let error = $state<string | null>(null);
     let selectedSeasons = $state<number[]>([]);
     let cachedOnly = $state(true);
+    const ALL_PROVIDERS = ["realdebrid", "premiumize", "torbox"];
+    let selectedProviders = $state<string[]>([...ALL_PROVIDERS]);
     let advancedOpen = $state(false);
     let customTmdbId = $state("");
     let customTvdbId = $state("");
@@ -137,8 +141,28 @@
         mediaType === "tv" && seasons.length > 0 && !isEpisodeMode
     );
     const visibleStreams = $derived(
-        cachedOnly ? streams.filter((stream) => stream.isCached) : streams
+        streams.filter((stream) => {
+            if (cachedOnly && !stream.isCached) return false;
+            // Subset selected: only candidates cached on a chosen provider.
+            // Uncached / provider-unknown candidates have no provider yet, so
+            // they hide until "All providers" is reselected.
+            if (selectedProviders.length < ALL_PROVIDERS.length)
+                return (stream.cachedProviders ?? []).some((p) => selectedProviders.includes(p));
+            return true;
+        })
     );
+    const providerFilterLabel = $derived(
+        selectedProviders.length === ALL_PROVIDERS.length
+            ? "All providers"
+            : selectedProviders.length === 0
+              ? "No providers"
+              : selectedProviders.map(providerLabel).join(" + ")
+    );
+    function toggleProvider(provider: string, checked: boolean) {
+        selectedProviders = checked
+            ? [...new Set([...selectedProviders, provider])]
+            : selectedProviders.filter((p) => p !== provider);
+    }
     const resolvedTmdbId = $derived(
         mediaType === "movie" ? (clean(customTmdbId) ?? externalId) : null
     );
@@ -186,6 +210,7 @@
         explicitHash = "";
         profileName = "";
         advancedOpen = false;
+        selectedProviders = [...ALL_PROVIDERS];
         selectedSeasons = seasons
             .filter((season) => season.status !== "Available")
             .map((season) => season.season_number)
@@ -404,6 +429,22 @@
                                     }}>
                                     Cached only {cachedOnly ? "On" : "Off"}
                                 </button>
+                                <DropdownMenu.Root>
+                                    <DropdownMenu.Trigger>
+                                        {#snippet child({ props })}
+                                            <button type="button" {...props} class="inline-flex w-fit items-center gap-1 rounded-full border min-h-11 px-3 py-2 text-sm transition {selectedProviders.length < ALL_PROVIDERS.length ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-200' : 'border-white/10 text-zinc-400'}">
+                                                {providerFilterLabel}<ChevronDown class="h-4 w-4" />
+                                            </button>
+                                        {/snippet}
+                                    </DropdownMenu.Trigger>
+                                    <DropdownMenu.Content align="start">
+                                        <DropdownMenu.Item onclick={() => (selectedProviders = [...ALL_PROVIDERS])}>All providers</DropdownMenu.Item>
+                                        <DropdownMenu.Separator />
+                                        {#each ALL_PROVIDERS as provider (provider)}
+                                            <DropdownMenu.CheckboxItem checked={selectedProviders.includes(provider)} onCheckedChange={(checked) => toggleProvider(provider, checked)} closeOnSelect={false}>{providerLabel(provider)}</DropdownMenu.CheckboxItem>
+                                        {/each}
+                                    </DropdownMenu.Content>
+                                </DropdownMenu.Root>
                                 <button
                                     type="button"
                                     class="inline-flex w-fit items-center rounded-full border border-white/10 min-h-11 px-3 py-2 text-sm text-zinc-400 transition hover:border-white/20 hover:text-zinc-200"
@@ -507,7 +548,7 @@
                                     <LoaderCircle class="mx-auto mb-3 h-5 w-5 animate-spin" />
                                     Waiting for backend results...
                                 {:else if streams.length && cachedOnly}
-                                    No cached streams matched the current filter.
+                                    No streams matched the current filters. Provider filter hides uncached candidates — reselect All providers to see them.
                                 {:else}
                                     Click "Find Streams" to start discovery.
                                 {/if}
