@@ -19,6 +19,9 @@ pub const KIND_QUOTA_EXHAUSTED: &str = "quota_exhausted";
 pub const KIND_DEAD_DATA: &str = "dead_data";
 pub const KIND_VERIFY_DEAD: &str = "verify_dead";
 pub const KIND_VERIFY_PASSED: &str = "verify_passed";
+/// Probe could not read the copy (connect/timeout, no probeable file):
+/// no verdict on the data, and the copy must not commit unverified.
+pub const KIND_VERIFY_INCONCLUSIVE: &str = "verify_inconclusive";
 pub const KIND_LINK_HEALTH_RUN: &str = "link_health_run";
 pub const KIND_LINK_HEALTH_REPAIRED: &str = "link_health_repaired";
 pub const KIND_LINK_HEALTH_DEFERRED: &str = "link_health_deferred";
@@ -31,12 +34,13 @@ pub const KIND_WALK_FAILED: &str = "walk_failed";
 pub const KIND_WALK_DEFERRED: &str = "walk_deferred";
 pub const KIND_WALK_QUOTA_BLOCKED: &str = "walk_quota_blocked";
 
-pub const ALL_KINDS: [&str; 16] = [
+pub const ALL_KINDS: [&str; 17] = [
     KIND_RATE_LIMIT_429,
     KIND_QUOTA_EXHAUSTED,
     KIND_DEAD_DATA,
     KIND_VERIFY_DEAD,
     KIND_VERIFY_PASSED,
+    KIND_VERIFY_INCONCLUSIVE,
     KIND_LINK_HEALTH_RUN,
     KIND_LINK_HEALTH_REPAIRED,
     KIND_LINK_HEALTH_DEFERRED,
@@ -192,7 +196,7 @@ mod tests {
 
     #[test]
     fn kinds_are_the_dashboard_contract() {
-        assert_eq!(ALL_KINDS.len(), 16);
+        assert_eq!(ALL_KINDS.len(), 17);
         for kind in ALL_KINDS {
             assert!(kind.chars().all(|c| c.is_ascii_lowercase() || c == '_' || c.is_ascii_digit()));
         }

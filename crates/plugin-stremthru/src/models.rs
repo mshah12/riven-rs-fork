@@ -1,5 +1,19 @@
 use serde::Deserialize;
 
+/// Stores return `"files": null` (not `[]`) for a torrent that is only
+/// queued — Premiumize does this on the add response for a hash it has to
+/// fetch. `#[serde(default)]` only covers a missing field, so a null used
+/// to fail the whole torz parse as "invalid torz response" before the
+/// status check could classify it as not-ready/unavailable (Ebenezer
+/// manual pick, Dec 29, 2026). Treat null as an empty file list.
+fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 use riven_core::types::TorrentStatus;
 
 #[derive(Deserialize)]
@@ -42,7 +56,7 @@ pub struct StremthruCacheCheck {
 pub struct StremthruCacheItem {
     pub hash: String,
     pub status: TorrentStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub files: Vec<StremthruCacheFile>,
 }
 
@@ -60,7 +74,7 @@ pub struct StremthruCacheFile {
 pub struct StremthruTorz {
     pub id: String,
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub files: Vec<StremthruFile>,
 }
 
@@ -90,7 +104,7 @@ pub struct StremthruNewzAdd {
 pub struct StremthruNewz {
     #[serde(default)]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub files: Vec<StremthruFile>,
 }
 

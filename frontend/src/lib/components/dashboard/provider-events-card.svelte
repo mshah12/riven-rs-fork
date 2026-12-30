@@ -17,6 +17,7 @@
         dead_data: "Dead-data blacklists",
         verify_dead: "Verify failed (dead)",
         verify_passed: "Verify passed",
+        verify_inconclusive: "Verify inconclusive (deferred)",
         link_health_repaired: "Link-health repaired",
         link_health_deferred: "Link-health deferred"
     };

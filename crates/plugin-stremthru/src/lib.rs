@@ -92,12 +92,31 @@ fn store_score_key(store: &str) -> String {
 /// download path. Fresh signals only at call sites: a cooldown skip is
 /// the same incident, not a new 429/quota event.
 fn record_event(provider: &str, kind: &'static str, detail: String) {
+    record_event_for_item(provider, kind, detail, None);
+}
+
+/// Verify outcomes carry the media item id so the per-title attempt
+/// history shows whether verification actually ran on the landed copy
+/// (it previously recorded item=None, so Ebenezer's missing verify event
+/// was invisible from the title timeline).
+fn record_event_for_item(
+    provider: &str,
+    kind: &'static str,
+    detail: String,
+    media_item_id: Option<i64>,
+) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
     let provider = provider.to_owned();
     tokio::spawn(async move {
-        riven_db::repo::record_provider_event(Some(&provider), kind, Some(&detail), None).await;
+        riven_db::repo::record_provider_event(
+            Some(&provider),
+            kind,
+            Some(&detail),
+            media_item_id,
+        )
+        .await;
     });
 }
 
@@ -142,7 +161,10 @@ fn handled_unavailable(store: &str, error: &anyhow::Error) -> bool {
         record_event(
             store,
             riven_db::repo::KIND_QUOTA_EXHAUSTED,
-            format!("quota exhausted; refill cooldown {}s", unavailable.retry_after.as_secs()),
+            format!(
+                "quota exhausted; refill cooldown {}s",
+                unavailable.retry_after.as_secs()
+            ),
         );
         tracing::warn!(
             store,
@@ -299,7 +321,7 @@ impl Plugin for StremthruPlugin {
 
     async fn on_download_requested(
         &self,
-        _id: i64,
+        id: i64,
         info_hash: &str,
         magnet: &str,
         cached_stores: &[riven_core::types::CachedStoreEntry],
@@ -316,11 +338,13 @@ impl Plugin for StremthruPlugin {
         let mut any_network_error = false;
         let mut any_rate_limited = false;
         let mut any_unavailable = false;
+        let mut any_probe_inconclusive = false;
 
         if is_nzb_info_hash(info_hash) {
             let newz_stores = get_newz_stores(&ctx.settings);
             let newz_scores = get_store_scores(&ctx.redis, &newz_stores).await;
             return handle_newz_download(
+                id,
                 info_hash,
                 magnet,
                 &base_url,
@@ -439,20 +463,42 @@ impl Plugin for StremthruPlugin {
                     )
                     .await
                     {
-                        ProbeOutcome::Alive { probed } => {
-                            if probed {
-                                record_event(
-                                    attempt.store,
-                                    riven_db::repo::KIND_VERIFY_PASSED,
-                                    format!("multi-offset probe passed ({info_hash})"),
-                                );
-                            }
+                        ProbeOutcome::Alive => {
+                            record_event_for_item(
+                                attempt.store,
+                                riven_db::repo::KIND_VERIFY_PASSED,
+                                format!("multi-offset probe passed ({info_hash})"),
+                                Some(id),
+                            );
+                        }
+                        // Unproven is not verified: fall through to the
+                        // next provider instead of committing a copy no
+                        // read ever touched (Ebenezer TorBox manual pick
+                        // landed dead this way, Dec 29, 2026). No score
+                        // penalty and no blacklist verdict — if nothing
+                        // lands verified, the job defers and retries.
+                        ProbeOutcome::Inconclusive => {
+                            record_event_for_item(
+                                attempt.store,
+                                riven_db::repo::KIND_VERIFY_INCONCLUSIVE,
+                                format!("multi-offset probe inconclusive ({info_hash})"),
+                                Some(id),
+                            );
+                            tracing::warn!(
+                                store = attempt.store,
+                                info_hash,
+                                release,
+                                "probe inconclusive; not committing unverified copy, trying next provider"
+                            );
+                            any_probe_inconclusive = true;
+                            continue;
                         }
                         ProbeOutcome::Dead => {
-                            record_event(
+                            record_event_for_item(
                                 attempt.store,
                                 riven_db::repo::KIND_VERIFY_DEAD,
                                 format!("multi-offset probe dead ({info_hash})"),
+                                Some(id),
                             );
                             adjust_store_score(&ctx.redis, attempt.store, -5).await;
                             tracing::warn!(
@@ -540,6 +586,12 @@ impl Plugin for StremthruPlugin {
         // the whole job on the short rate-limit ladder.
         if any_unavailable {
             return Err(ProviderUnavailableError.into());
+        }
+        if any_probe_inconclusive {
+            // Every copy that could have landed was unproven, not dead:
+            // defer on the rate-limit ladder rather than committing
+            // unverified or blacklisting a release nobody could read.
+            return Err(RateLimitedError.into());
         }
         if any_network_error {
             anyhow::bail!("network error contacting store");
@@ -830,21 +882,25 @@ fn locked_link_store(link: &str) -> Option<&str> {
 /// stream link for the largest files and range-read header/middle/tail.
 /// A store can list a torrent cached while its data is dead (all-zero
 /// or I/O-error chunks — Alien: Covenant BEN.THE.MEN on TorBox,
-/// Friends S06E07). Returns false only on positive dead evidence;
-/// inconclusive network failures accept, so a blip never blacklists
-/// a good release. Caller falls through to the next provider, and
-/// core falls through to the next candidate. A quota/rate-limit failure
+/// Friends S06E07). Dead only on positive dead evidence; an inconclusive
+/// probe (connect/timeout after a retry, no probeable file) is neither
+/// dead nor verified — the caller falls through to the next provider and
+/// defers if nothing lands verified, so a blip never blacklists a good
+/// release and never commits an unread copy either. Core then falls
+/// through to the next candidate. A quota/rate-limit failure
 /// during the probe is not dead evidence: it surfaces as
 /// `RateLimited`/`Unavailable` so the caller falls through without a
 /// health-score penalty or a blacklist verdict.
 enum ProbeOutcome {
-    /// `probed` is false when nothing was read (no probeable file, or an
-    /// inconclusive network failure accepted the copy): that is not a
-    /// passed verification and must not inflate the verify counter.
-    Alive { probed: bool },
+    /// Multi-offset reads succeeded on the largest file(s).
+    Alive,
     Dead,
     RateLimited,
     Unavailable,
+    /// Nothing could be read (no probeable file, or connect/timeout even
+    /// after a retry): no verdict on the data. The caller must fall
+    /// through / defer, never commit the copy as verified.
+    Inconclusive,
 }
 
 async fn probe_download_data(
@@ -854,14 +910,18 @@ async fn probe_download_data(
     api_key: &str,
     files: &[crate::models::StremthruFile],
 ) -> ProbeOutcome {
+    // Probe the largest linked files. No size floor: a small episode file
+    // is still the copy being committed, and skipping it used to commit
+    // it completely unverified.
     let mut videos: Vec<&crate::models::StremthruFile> = files
         .iter()
-        .filter(|f| f.size > 50_000_000 && !f.link.is_empty())
+        .filter(|f| f.size > 0 && !f.link.is_empty())
         .collect();
     videos.sort_by_key(|f| std::cmp::Reverse(f.size));
     videos.truncate(3);
     if videos.is_empty() {
-        return ProbeOutcome::Alive { probed: false };
+        tracing::warn!(store, "probe: no linked file with a size; inconclusive");
+        return ProbeOutcome::Inconclusive;
     }
     let fractions: &[f64] = if videos.len() == 1 {
         &[0.0, 0.25, 0.5, 0.75]
@@ -893,7 +953,20 @@ async fn probe_download_data(
                 .get(&link)
                 .header("Range", format!("bytes={offset}-{}", offset + 32_767))
                 .timeout(Duration::from_secs(20));
-            match request.send().await {
+            // One retry on connect/timeout: a single blip must not turn
+            // into either an unverified commit (old behaviour) or a
+            // deferred job when the copy is actually readable.
+            let mut send_result = request.send().await;
+            if matches!(&send_result, Err(e) if e.is_connect() || e.is_timeout()) {
+                let retry = ctx
+                    .http
+                    .raw()
+                    .get(&link)
+                    .header("Range", format!("bytes={offset}-{}", offset + 32_767))
+                    .timeout(Duration::from_secs(20));
+                send_result = retry.send().await;
+            }
+            match send_result {
                 Ok(mut response) => {
                     if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                         record_event(
@@ -930,8 +1003,8 @@ async fn probe_download_data(
                     }
                 }
                 Err(error) if error.is_connect() || error.is_timeout() => {
-                    tracing::debug!(store, offset, error = %error, "probe inconclusive; accepting");
-                    return ProbeOutcome::Alive { probed: false };
+                    tracing::warn!(store, offset, error = %error, "probe inconclusive after retry; not accepting unverified");
+                    return ProbeOutcome::Inconclusive;
                 }
                 Err(error) => {
                     tracing::warn!(store, offset, error = %error, "probe request failed; dead data");
@@ -940,7 +1013,7 @@ async fn probe_download_data(
             }
         }
     }
-    ProbeOutcome::Alive { probed: true }
+    ProbeOutcome::Alive
 }
 
 /// Whether a store call failed to reach the store at all (as opposed to the
@@ -952,6 +1025,7 @@ fn is_network_error(error: &anyhow::Error) -> bool {
 }
 
 async fn handle_newz_download(
+    id: i64,
     info_hash: &str,
     handle: &str,
     base_url: &str,
@@ -993,6 +1067,7 @@ async fn handle_newz_download(
     let mut any_network_error = false;
     let mut any_rate_limited = false;
     let mut any_unavailable = false;
+    let mut any_probe_inconclusive = false;
     for (store, api_key) in ordered {
         match add_newz(
             &ctx.http,
@@ -1006,6 +1081,49 @@ async fn handle_newz_download(
         .await
         {
             Ok(Some(newz)) => {
+                match probe_download_data(ctx, base_url, store, api_key, &newz.files).await {
+                    ProbeOutcome::Alive => {
+                        record_event_for_item(
+                            store,
+                            riven_db::repo::KIND_VERIFY_PASSED,
+                            format!("multi-offset probe passed ({info_hash})"),
+                            Some(id),
+                        );
+                    }
+                    ProbeOutcome::Dead => {
+                        record_event_for_item(
+                            store,
+                            riven_db::repo::KIND_VERIFY_DEAD,
+                            format!("multi-offset probe dead ({info_hash})"),
+                            Some(id),
+                        );
+                        adjust_store_score(&ctx.redis, store, -5).await;
+                        tracing::warn!(
+                            store,
+                            info_hash,
+                            "newz data dead on multi-offset probe; trying next provider"
+                        );
+                        continue;
+                    }
+                    ProbeOutcome::Inconclusive => {
+                        record_event_for_item(
+                            store,
+                            riven_db::repo::KIND_VERIFY_INCONCLUSIVE,
+                            format!("multi-offset probe inconclusive ({info_hash})"),
+                            Some(id),
+                        );
+                        any_probe_inconclusive = true;
+                        continue;
+                    }
+                    ProbeOutcome::RateLimited => {
+                        any_rate_limited = true;
+                        continue;
+                    }
+                    ProbeOutcome::Unavailable => {
+                        any_unavailable = true;
+                        continue;
+                    }
+                }
                 adjust_store_score(&ctx.redis, store, 5).await;
                 tracing::debug!(store, info_hash, files = newz.files.len(), "newz added");
                 let download = download_result_from_files(store, info_hash, newz.files);
@@ -1036,6 +1154,9 @@ async fn handle_newz_download(
     }
     if any_unavailable {
         return Err(ProviderUnavailableError.into());
+    }
+    if any_probe_inconclusive {
+        return Err(RateLimitedError.into());
     }
     if any_network_error {
         anyhow::bail!("network error contacting newz store");

@@ -73,15 +73,34 @@ pub async fn attempt_download(
 ) -> DownloadAttemptOutcome {
     let detail = stream_raw_title(stream).to_owned();
     let hash = stream.info_hash.clone();
-    let outcome = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate, settings).await;
+    let (outcome, actual_provider) = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate, settings).await;
     let kind = match outcome {
         DownloadAttemptOutcome::Succeeded|DownloadAttemptOutcome::Progressed|DownloadAttemptOutcome::TerminalHandled => repo::KIND_ATTEMPT_SUCCEEDED,
         DownloadAttemptOutcome::Failed => repo::KIND_ATTEMPT_FAILED,
         DownloadAttemptOutcome::Deferred => repo::KIND_ATTEMPT_DEFERRED,
         DownloadAttemptOutcome::ProviderUnavailable => repo::KIND_ATTEMPT_QUOTA_BLOCKED,
     };
-    repo::record_attempt_event(provider, kind, Some(&detail), Some(id), Some(&hash), profile, Some(walk_id)).await;
+    // The walk's outer provider is only who was *asked first*: with an
+    // empty cached-stores list the plugin checks/tries every store, so a
+    // TorBox copy can land inside the "realdebrid" iteration (Ebenezer
+    // manual pick, Dec 29, 2026 — success was recorded as Real-Debrid
+    // while the stored file was TorBox). Record who actually landed.
+    let event_provider = event_provider(provider, actual_provider.as_deref(), kind == repo::KIND_ATTEMPT_SUCCEEDED);
+    if kind == repo::KIND_ATTEMPT_SUCCEEDED
+        && let (Some(asked), Some(actual)) = (provider, actual_provider.as_deref())
+        && !asked.eq_ignore_ascii_case(actual)
+    {
+        tracing::warn!(id, asked_provider = asked, actual_provider = actual, info_hash = %hash,
+            "download: landed provider differs from walk provider; recording actual provider");
+    }
+    repo::record_attempt_event(event_provider, kind, Some(&detail), Some(id), Some(&hash), profile, Some(walk_id)).await;
     outcome
+}
+
+/// Provider to stamp on the attempt event: the provider that actually
+/// landed the copy on success, otherwise the provider the walk asked.
+fn event_provider<'a>(asked: Option<&'a str>, actual: Option<&'a str>, succeeded: bool) -> Option<&'a str> {
+    if succeeded { actual.or(asked) } else { asked }
 }
 
 async fn attempt_download_inner(
@@ -94,7 +113,7 @@ async fn attempt_download_inner(
     hierarchy: Option<&DownloadHierarchyContext>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
     settings: Option<&riven_rank::RankSettings>,
-) -> DownloadAttemptOutcome {
+) -> (DownloadAttemptOutcome, Option<String>) {
     let info_hash = &stream.info_hash;
     let stream_id = Some(stream.id);
     let resolution = stream_resolution(stream).to_owned();
@@ -233,11 +252,11 @@ async fn attempt_download_inner(
         && judges_the_release(verdict.saw_rate_limited, verdict.saw_undecidable)
             == Judgement::Deferred
     {
-        return DownloadAttemptOutcome::Deferred;
+        return (DownloadAttemptOutcome::Deferred, None);
     }
 
     if verdict.result.is_none() && verdict.saw_provider_unavailable {
-        return DownloadAttemptOutcome::ProviderUnavailable;
+        return (DownloadAttemptOutcome::ProviderUnavailable, None);
     }
 
     let Some(download) = verdict.result else {
@@ -247,9 +266,10 @@ async fn attempt_download_inner(
             raw_title,
             "download: no download plugin could provide this release"
         );
-        return DownloadAttemptOutcome::Failed;
+        return (DownloadAttemptOutcome::Failed, None);
     };
     let download = *download;
+    let actual_provider = download.provider.clone();
 
     let fresh_item = match repo::get_media_item(id).await {
         Ok(Some(fresh)) => fresh,
@@ -260,7 +280,7 @@ async fn attempt_download_inner(
                 raw_title,
                 "download: item was deleted while the download was being set up; discarding it"
             );
-            return DownloadAttemptOutcome::Failed;
+            return (DownloadAttemptOutcome::Failed, actual_provider);
         }
         Err(error) => {
             tracing::error!(
@@ -270,12 +290,12 @@ async fn attempt_download_inner(
                 %error,
                 "download: could not re-read the item from the database before saving the files; discarding this download"
             );
-            return DownloadAttemptOutcome::Failed;
+            return (DownloadAttemptOutcome::Failed, actual_provider);
         }
     };
     let item = &fresh_item;
 
-    match item.item_type {
+    let outcome = match item.item_type {
         MediaItemType::Movie => {
             if persist_movie(
                 item,
@@ -426,12 +446,13 @@ async fn attempt_download_inner(
                 }
             }
         }
-    }
+    };
+    (outcome, actual_provider)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Judgement, judges_the_release};
+    use super::{Judgement, event_provider, judges_the_release};
 
     /// The walk blacklists a stream permanently once an attempt comes back
     /// `Failed`, so "no plugin could judge this release" must never land
@@ -446,5 +467,16 @@ mod tests {
         assert_eq!(judges_the_release(true, true), Judgement::Deferred);
         // Every plugin looked and none could provide it: a real verdict.
         assert_eq!(judges_the_release(false, false), Judgement::Failed);
+    }
+
+    /// Ebenezer (Dec 29, 2026): walk asked Real-Debrid first with an
+    /// empty cached-stores list, plugin landed TorBox, success event said
+    /// Real-Debrid. Success must stamp the landing provider.
+    #[test]
+    fn success_event_stamps_actual_landing_provider() {
+        assert_eq!(event_provider(Some("realdebrid"), Some("torbox"), true), Some("torbox"));
+        assert_eq!(event_provider(Some("realdebrid"), None, true), Some("realdebrid"));
+        assert_eq!(event_provider(None, Some("torbox"), true), Some("torbox"));
+        assert_eq!(event_provider(Some("realdebrid"), Some("torbox"), false), Some("realdebrid"));
     }
 }

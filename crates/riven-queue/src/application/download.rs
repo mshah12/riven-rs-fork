@@ -669,8 +669,21 @@ async fn run_preferred_stream(
         .attempt_unknown_downloads
         .load(std::sync::atomic::Ordering::SeqCst);
 
+    // Attempt only providers where the pick is actually cached, in
+    // provider order (Real-Debrid > Premiumize > TorBox). The old loop
+    // attempted every provider regardless: on the first provider where
+    // the pick was NOT cached, stores was empty, and empty cached-stores
+    // means "check/try every store" inside the plugin — so a TorBox
+    // manual pick was attempted inside the Real-Debrid iteration, tried
+    // Premiumize first by health score, and its success was recorded as
+    // Real-Debrid (Ebenezer, Dec 29, 2026). The automatic walk already
+    // skips uncached providers; the manual walk now does the same, with
+    // one all-store attempt only when no provider has it cached (an
+    // uncached pick the user explicitly chose).
+    let mut cached_attempts: Vec<(Option<String>, Vec<CachedStoreEntry>)> = Vec::new();
+    let mut lookup_deferred = false;
     for (plugin, provider) in plugin_providers {
-        let cached_files = match cache
+        match cache
             .lookup(
                 queue,
                 plugin,
@@ -680,14 +693,28 @@ async fn run_preferred_stream(
             )
             .await
         {
-            Ok(files) => files,
-            Err(WalkBlock::Deferred) => return DownloadWalkOutcome::Deferred,
-            // Quota-exhausted provider: try the next provider for the
-            // manually chosen stream instead of requeueing behind it.
-            Err(WalkBlock::Unavailable) => continue,
-        };
-        let stores = stores_for_attempt(provider, cached_files);
+            Ok(Some(files)) => {
+                cached_attempts.push((provider.clone(), stores_for_attempt(provider, Some(files))));
+            }
+            Ok(None) => {}
+            // A rate-limited cache-check says nothing about the other
+            // providers: a cached copy elsewhere can still land now.
+            Err(WalkBlock::Deferred) => lookup_deferred = true,
+            // Quota-exhausted provider: skip it for this pick.
+            Err(WalkBlock::Unavailable) => {}
+        }
+    }
+    if cached_attempts.is_empty() && lookup_deferred {
+        return DownloadWalkOutcome::Deferred;
+    }
+    let attempts: Vec<(Option<String>, Vec<CachedStoreEntry>)> = if cached_attempts.is_empty() {
+        vec![(None, Vec::new())]
+    } else {
+        cached_attempts
+    };
 
+    let mut attempt_deferred = false;
+    for (provider, stores) in attempts {
         match attempt_download(
             walk_id,
             provider.as_deref(),
@@ -708,7 +735,9 @@ async fn run_preferred_stream(
             DownloadAttemptOutcome::Failed | DownloadAttemptOutcome::ProviderUnavailable => {
                 continue;
             }
-            DownloadAttemptOutcome::Deferred => return DownloadWalkOutcome::Deferred,
+            // Rate-limited/inconclusive on this provider: a verified copy
+            // on the next provider still beats deferring the whole pick.
+            DownloadAttemptOutcome::Deferred => attempt_deferred = true,
             DownloadAttemptOutcome::TerminalHandled | DownloadAttemptOutcome::Progressed => {
                 return DownloadWalkOutcome::Finished;
             }
@@ -717,6 +746,9 @@ async fn run_preferred_stream(
                 return DownloadWalkOutcome::Finished;
             }
         }
+    }
+    if attempt_deferred || lookup_deferred {
+        return DownloadWalkOutcome::Deferred;
     }
 
     tracing::warn!(
