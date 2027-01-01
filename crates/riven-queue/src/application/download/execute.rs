@@ -7,7 +7,8 @@ use riven_db::repo;
 
 use super::helpers::{stream_raw_title, stream_resolution};
 use super::persist::{
-    SeasonPersistOutcome, persist_episode, persist_movie, persist_season, persist_show,
+    DownloadOrigin, SeasonPersistOutcome, persist_episode, persist_movie, persist_season,
+    persist_show,
 };
 use crate::JobQueue;
 use crate::context::DownloadHierarchyContext;
@@ -65,15 +66,18 @@ fn judges_the_release(saw_rate_limited: bool, saw_undecidable: bool) -> Judgemen
     }
 }
 
+/// `origin` is the single-copy origin flag (phase13, see
+/// `DownloadOrigin`): the caller decides, this layer only threads it
+/// to the persist functions.
 pub async fn attempt_download(
     walk_id: &str, provider: Option<&str>, id: i64, queue: &JobQueue, stream: &Stream,
     stores: Vec<CachedStoreEntry>, profile: Option<&str>, start_time: Instant,
     hierarchy: Option<&DownloadHierarchyContext>, bitrate: Option<riven_core::downloader::BitrateLimits>,
-    settings: Option<&riven_rank::RankSettings>,
+    settings: Option<&riven_rank::RankSettings>, origin: DownloadOrigin,
 ) -> DownloadAttemptOutcome {
     let detail = stream_raw_title(stream).to_owned();
     let hash = stream.info_hash.clone();
-    let (outcome, actual_provider) = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate, settings).await;
+    let (outcome, actual_provider) = attempt_download_inner(id, queue, stream, stores, profile, start_time, hierarchy, bitrate, settings, origin).await;
     let kind = match outcome {
         DownloadAttemptOutcome::Succeeded|DownloadAttemptOutcome::Progressed|DownloadAttemptOutcome::TerminalHandled => repo::KIND_ATTEMPT_SUCCEEDED,
         DownloadAttemptOutcome::Failed => repo::KIND_ATTEMPT_FAILED,
@@ -113,6 +117,7 @@ async fn attempt_download_inner(
     hierarchy: Option<&DownloadHierarchyContext>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
     settings: Option<&riven_rank::RankSettings>,
+    origin: DownloadOrigin,
 ) -> (DownloadAttemptOutcome, Option<String>) {
     let info_hash = &stream.info_hash;
     let stream_id = Some(stream.id);
@@ -306,6 +311,7 @@ async fn attempt_download_inner(
                 resolution_ref,
                 profile,
                 bitrate,
+                origin,
             )
             .await
             {
@@ -339,6 +345,7 @@ async fn attempt_download_inner(
                 profile,
                 bitrate,
                 settings,
+                origin,
             )
             .await
             {
@@ -371,6 +378,7 @@ async fn attempt_download_inner(
                 raw_title,
                 profile,
                 settings,
+                origin,
             )
             .await
             {
@@ -414,6 +422,7 @@ async fn attempt_download_inner(
                 stream_id,
                 profile,
                 settings,
+                origin,
             )
             .await
             {

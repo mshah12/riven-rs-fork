@@ -22,7 +22,7 @@ use crate::context::{
 use crate::discovery::load_active_profiles;
 use crate::{DownloadJob, JobQueue, RankStreamsJob};
 
-use self::persist::finalize_download_success;
+use self::persist::{DownloadOrigin, finalize_download_success};
 
 use self::candidates::{
     TitleMatchContext, group_equal_quality_tiers, rank_streams_for_profile,
@@ -50,8 +50,8 @@ pub async fn run_rank_streams(id: i64, job: &RankStreamsJob, queue: &JobQueue) {
     // `Completed` is only allowed through when the caller asked for a
     // specific stream (`preferred_info_hash` set): that's an explicit manual
     // pick (e.g. `downloadDiscoveredStream`), not the automatic best-stream
-    // path, and it's how a second profile/version gets added to an item that
-    // already has one. The automatic pipeline still treats `Completed` as
+    // path, and since phase13 it replaces the item's existing copy instead
+    // of adding a second version beside it. The automatic pipeline still treats `Completed` as
     // terminal (see `process_media_item`), so an unattended re-run here would
     // otherwise fight that design decision.
     if !matches!(
@@ -129,9 +129,9 @@ pub async fn run(id: i64, job: &DownloadJob, queue: &JobQueue) {
     };
 
     // Same `Completed` carve-out as `run_rank_streams` above: only a manually
-    // chosen stream (`preferred_info_hash`) may add a download to an item
-    // that's already `Completed`, so a second profile/version can be added
-    // alongside the first. The automatic best-stream path stays blocked,
+    // chosen stream (`preferred_info_hash`) may download into an item
+    // that's already `Completed`, replacing its existing copy (phase13
+    // single-copy). The automatic best-stream path stays blocked,
     // matching `process_media_item`'s treatment of `Completed` as terminal.
     if !matches!(
         item.state,
@@ -729,6 +729,11 @@ async fn run_preferred_stream(
             // Manual pick: no profile settings loaded on this path, so the
             // inner-file identity gate uses the default similarity threshold.
             None,
+            // Preferred picks — manual and background automation alike —
+            // always replace the existing copy across profiles: the
+            // profile name is only a tag on the kept copy, never a
+            // second version beside the old one (phase13).
+            DownloadOrigin::Preferred,
         )
         .await
         {
@@ -984,6 +989,7 @@ async fn run_downloads(
                         hierarchy,
                         Some(bitrate_limits),
                         Some(profile_settings),
+                        auto_walk_origin(profiles.len()),
                     )
                     .await
                     {
@@ -1131,6 +1137,21 @@ async fn run_downloads(
 
     finalize_download_success(id, item, queue, start_time, None, None, hierarchy).await;
     DownloadWalkOutcome::Finished
+}
+
+/// Single-copy origin rule for the automatic walk (phase13): with
+/// exactly one ranking profile active there is only ever one intended
+/// copy, so a landing replaces whatever is there (e.g. a blank-profile
+/// manual copy) instead of coexisting beside it. With several profiles
+/// each legitimately keeps its own copy, so the walk upserts per
+/// profile as before. Preferred/manual and background-automation picks
+/// bypass this and always replace.
+fn auto_walk_origin(active_profiles: usize) -> DownloadOrigin {
+    if active_profiles == 1 {
+        DownloadOrigin::AutoSingleProfile
+    } else {
+        DownloadOrigin::AutoMultiProfile
+    }
 }
 
 fn stores_for_attempt(

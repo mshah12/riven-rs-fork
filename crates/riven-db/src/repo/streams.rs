@@ -9,7 +9,7 @@ use sea_orm::ActiveValue::{Set, Unchanged};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -1029,6 +1029,380 @@ pub async fn create_media_entry(input: MediaEntryInput<'_>) -> Result<FileSystem
 
 use riven_rank::derive_media_metadata as parse_filename_metadata;
 
+/// Outcome of [`replace_media_entries`]: the kept (new) entries and the
+/// VFS paths of the copies they replaced.
+pub struct ReplaceMediaEntriesOutcome {
+    pub entries: Vec<FileSystemEntry>,
+    pub replaced_paths: Vec<String>,
+}
+
+/// Validate a replacement set: non-empty, every input for the same item,
+/// distinct non-empty paths. Returns the shared `media_item_id`.
+///
+/// Pure so the guard rails are unit-testable without a database — a bad
+/// set must be rejected before any row is touched, because the delete
+/// half of a replace is destructive by design.
+fn validate_replace_inputs(inputs: &[MediaEntryInput<'_>]) -> Result<i64> {
+    let Some(first) = inputs.first() else {
+        anyhow::bail!("replace_media_entries requires at least one entry");
+    };
+    let item_id = first.media_item_id;
+    let mut paths: HashSet<&str> = HashSet::with_capacity(inputs.len());
+    for input in inputs {
+        if input.media_item_id != item_id {
+            anyhow::bail!(
+                "replace_media_entries inputs span multiple items ({} and {})",
+                item_id,
+                input.media_item_id
+            );
+        }
+        if input.path.is_empty() {
+            anyhow::bail!("replace_media_entries input has an empty path");
+        }
+        if !paths.insert(input.path) {
+            anyhow::bail!("replace_media_entries duplicate path {}", input.path);
+        }
+    }
+    Ok(item_id)
+}
+
+/// Directory + filename stem of a VFS path (`/movies/X/X [ultra_hd].mkv`
+/// -> `/movies/X/X [ultra_hd]`). Subtitle rows live at
+/// `{media stem}.{language}.srt`, so the stem is what ties a subtitle to
+/// the copy it sits beside.
+fn path_stem(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem_len = file.rfind('.').filter(|&i| i > 0).unwrap_or(file.len());
+    &path[..path.len() - (file.len() - stem_len)]
+}
+
+/// Does `tag` look like a subtitle language tag (`en`, `pt-BR`,
+/// `english`)? Short, alphanumeric/hyphen only — titles with spaces or
+/// parentheses never qualify.
+fn is_language_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 16
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Where a subtitle row must move when the kept media copy is
+/// `kept_media_path`, or `None` when it already sits beside that copy.
+///
+/// The language column is authoritative (`{stem}.{language}.srt`, the
+/// shape `upsert_subtitle_entry` writes); rows without a language keep
+/// their trailing extension chain (`.en.srt`, `.srt`).
+fn subtitle_repoint_path(
+    subtitle_path: &str,
+    language: Option<&str>,
+    kept_media_path: &str,
+) -> Option<String> {
+    let kept_stem = path_stem(kept_media_path);
+    // Already beside the kept copy only when the path is exactly
+    // `{kept stem}.{language}.srt` — a `.pt1.en.srt` sidecar left by a
+    // split copy does not belong to a single-file replacement whose
+    // stem is a prefix of it.
+    let already_beside = match language {
+        Some(lang) if !lang.is_empty() => {
+            subtitle_path == format!("{kept_stem}.{lang}.srt")
+        }
+        _ => {
+            subtitle_path == format!("{kept_stem}.srt")
+                || (subtitle_path.starts_with(kept_stem)
+                    && subtitle_path[kept_stem.len()..].ends_with(".srt")
+                    && is_language_tag(
+                        subtitle_path[kept_stem.len()..]
+                            .trim_start_matches('.')
+                            .trim_end_matches(".srt"),
+                    )
+                    && subtitle_path[kept_stem.len()..].matches('.').count() == 2)
+        }
+    };
+    if already_beside {
+        return None;
+    }
+    let suffix = match language {
+        Some(lang) if !lang.is_empty() => format!(".{lang}.srt"),
+        _ => {
+            // Keep `.en.srt` / `.pt-BR.srt` / `.srt`. The segment before
+            // `.srt` only counts as a language tag when it looks like one:
+            // a dotted title's plain sidecar (`Dr. No (1962).srt`) must
+            // not have `. No (1962).srt` mistaken for its suffix.
+            let file = subtitle_path.rsplit('/').next().unwrap_or(subtitle_path);
+            let dots: Vec<usize> = file.match_indices('.').map(|(i, _)| i).collect();
+            match dots.as_slice() {
+                [] => ".srt".to_owned(),
+                [only] => file[*only..].to_owned(),
+                [.., second_last, last]
+                    if is_language_tag(&file[second_last + 1..*last]) =>
+                {
+                    file[*second_last..].to_owned()
+                }
+                [.., last] => file[*last..].to_owned(),
+            }
+        }
+    };
+    Some(format!("{kept_stem}{suffix}"))
+}
+
+/// Usenet hashes displaced when a kept path is overwritten in place: the
+/// old row at that path carried a different hash than the new input.
+/// Hashes of rows deleted outright come from the DELETE ... RETURNING;
+/// both sets feed the post-commit orphan cleanup, whose NOT EXISTS guard
+/// protects hashes a sibling entry still references.
+fn displaced_usenet_hashes(
+    existing: &[(String, Option<String>)],
+    inputs: &[MediaEntryInput<'_>],
+) -> Vec<String> {
+    let mut hashes: BTreeSet<String> = BTreeSet::new();
+    for (path, old_hash) in existing {
+        let Some(old_hash) = old_hash else { continue };
+        if let Some(input) = inputs.iter().find(|i| i.path == path)
+            && input.usenet_info_hash != Some(old_hash.as_str())
+        {
+            hashes.insert(old_hash.clone());
+        }
+    }
+    hashes.into_iter().collect()
+}
+
+/// Replace every media copy of one item with `inputs` as a single set —
+/// the single-copy enforcement behind manual picks, background
+/// automation, and single-profile automatic walks (phase13).
+///
+/// One transaction: lock the item row and its existing media/subtitle
+/// entries, upsert the new set assigning EXCLUDED exactly (a NULL
+/// download/stream URL, profile, or usenet hash in the new copy clears
+/// the old copy's instead of leaking it through COALESCE — the leak that
+/// let a blank-profile manual pick inherit stale fields), union
+/// `library_profiles` across old and new copies so no library view loses
+/// the title, repoint subtitle rows to the kept copy's stem, then delete
+/// every other media row for the item. Any failure rolls the whole set
+/// back with the old copy intact; callers only reach here after
+/// verify-before-commit (provider probe + identity/English gates), so
+/// the old copy is never deleted for an unverified replacement.
+///
+/// `inputs` is the complete kept set: one file for a movie, the
+/// `.pt1`/`.pt2` stack for a split episode. Orphaned usenet cleanup and
+/// state recompute run after commit, as in `dedupe_identical`.
+pub async fn replace_media_entries(
+    inputs: &[MediaEntryInput<'_>],
+) -> Result<ReplaceMediaEntriesOutcome> {
+    let item_id = validate_replace_inputs(inputs)?;
+
+    let tx = orm().begin().await?;
+
+    // Lock the item row first so concurrent persists/deletes for this
+    // item serialise on it. A missing row is not an error here: the
+    // upsert below then fails its FK check exactly as create_media_entry
+    // would, which callers already recognise as "deleted mid-persist".
+    tx.query_all_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id FROM media_items WHERE id = $1 FOR UPDATE",
+        [item_id.into()],
+    ))
+    .await?;
+
+    let existing_rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id, path, library_profiles, usenet_info_hash \
+             FROM filesystem_entries \
+             WHERE media_item_id = $1 AND entry_type = 'media' \
+             ORDER BY id \
+             FOR UPDATE",
+            [item_id.into()],
+        ))
+        .await?;
+    let mut existing: Vec<(String, Option<String>)> = Vec::with_capacity(existing_rows.len());
+    let mut existing_profiles: Vec<Option<serde_json::Value>> =
+        Vec::with_capacity(existing_rows.len());
+    for row in &existing_rows {
+        existing.push((
+            row.try_get::<String>("", "path")?,
+            row.try_get::<Option<String>>("", "usenet_info_hash")?,
+        ));
+        existing_profiles.push(row.try_get::<Option<serde_json::Value>>("", "library_profiles")?);
+    }
+
+    let subtitle_rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id, path, language \
+             FROM filesystem_entries \
+             WHERE media_item_id = $1 AND entry_type = 'subtitle' \
+             ORDER BY id \
+             FOR UPDATE",
+            [item_id.into()],
+        ))
+        .await?;
+
+    // Union library membership across the copies being replaced and the
+    // new set: replacing a file must never drop the title out of a
+    // library profile view the old copy belonged to.
+    let merged_library_profiles = super::phase3::merge_library_profiles(
+        existing_profiles
+            .iter()
+            .map(|p| p.as_ref())
+            .chain(inputs.iter().map(|i| i.library_profiles)),
+    );
+
+    let mut usenet_hashes: BTreeSet<String> =
+        displaced_usenet_hashes(&existing, inputs).into_iter().collect();
+
+    let mut kept_ids: Vec<i64> = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let media_metadata = parse_filename_metadata(input.original_filename);
+        let row = tx
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO filesystem_entries \
+                 (media_item_id, entry_type, path, file_size, original_filename, download_url, stream_url, \
+                  plugin, provider, media_metadata, stream_id, resolution, ranking_profile_name, library_profiles, \
+                  usenet_info_hash, usenet_file_index) \
+                 VALUES ($1, 'media', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                 ON CONFLICT (media_item_id, path) WHERE entry_type = 'media' \
+                 DO UPDATE SET \
+                     file_size             = EXCLUDED.file_size, \
+                     original_filename     = EXCLUDED.original_filename, \
+                     download_url          = EXCLUDED.download_url, \
+                     stream_url            = EXCLUDED.stream_url, \
+                     plugin                = EXCLUDED.plugin, \
+                     provider              = EXCLUDED.provider, \
+                     media_metadata        = EXCLUDED.media_metadata, \
+                     stream_id             = EXCLUDED.stream_id, \
+                     resolution            = EXCLUDED.resolution, \
+                     ranking_profile_name  = EXCLUDED.ranking_profile_name, \
+                     library_profiles      = EXCLUDED.library_profiles, \
+                     usenet_info_hash      = EXCLUDED.usenet_info_hash, \
+                     usenet_file_index     = EXCLUDED.usenet_file_index, \
+                     provider_download_id  = NULL, \
+                     file_hash             = NULL, \
+                     video_file_size       = NULL, \
+                     opensubtitles_id      = NULL, \
+                     updated_at            = NOW() \
+                 RETURNING id",
+                [
+                    item_id.into(),
+                    input.path.into(),
+                    input.file_size.into(),
+                    input.original_filename.into(),
+                    input.download_url.into(),
+                    input.stream_url.into(),
+                    input.plugin.into(),
+                    input.provider.into(),
+                    media_metadata.into(),
+                    input.stream_id.into(),
+                    input.resolution.into(),
+                    input.ranking_profile_name.into(),
+                    merged_library_profiles.clone().into(),
+                    input.usenet_info_hash.into(),
+                    input.usenet_file_index.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("replace_media_entries upsert returned no row"))?;
+        kept_ids.push(row.try_get::<i64>("", "id")?);
+    }
+
+    // Subtitles follow the kept copy: a sidecar left at the replaced
+    // copy's stem is invisible to players once that copy is deleted.
+    // The first input is the primary file (`.pt1` for a split episode).
+    let kept_path = inputs[0].path;
+    // The (media_item_id, language) unique index already prevents two
+    // same-language sidecars, but NULL-language rows can duplicate.
+    // If two rows would land on the same target path, keep the first
+    // (lowest id) and delete the redundant duplicate in this tx.
+    let mut subtitle_targets: HashSet<String> = HashSet::new();
+    for row in &subtitle_rows {
+        let subtitle_id: i64 = row.try_get("", "id")?;
+        let subtitle_path: String = row.try_get("", "path")?;
+        let language: Option<String> = row.try_get("", "language")?;
+        let target = subtitle_repoint_path(&subtitle_path, language.as_deref(), kept_path)
+            .unwrap_or_else(|| subtitle_path.clone());
+        if !subtitle_targets.insert(target.clone()) {
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM filesystem_entries WHERE id = $1 AND entry_type = 'subtitle'",
+                [subtitle_id.into()],
+            ))
+            .await?;
+            continue;
+        }
+        if target != subtitle_path {
+            let new_path = target;
+            tx.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE filesystem_entries \
+                 SET path = $2, parent_original_filename = $3, updated_at = NOW() \
+                 WHERE id = $1 AND entry_type = 'subtitle'",
+                [
+                    subtitle_id.into(),
+                    new_path.into(),
+                    inputs[0].original_filename.into(),
+                ],
+            ))
+            .await?;
+        }
+    }
+
+    let deleted_rows = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM filesystem_entries \
+             WHERE media_item_id = $1 AND entry_type = 'media' AND id <> ALL($2) \
+             RETURNING path, usenet_info_hash",
+            [item_id.into(), kept_ids.clone().into()],
+        ))
+        .await?;
+    let mut replaced_paths: Vec<String> = Vec::with_capacity(deleted_rows.len());
+    for row in &deleted_rows {
+        replaced_paths.push(row.try_get::<String>("", "path")?);
+        if let Some(hash) = row.try_get::<Option<String>>("", "usenet_info_hash")? {
+            usenet_hashes.insert(hash);
+        }
+    }
+
+    let mut entries: Vec<FileSystemEntry> = Vec::with_capacity(kept_ids.len());
+    for entry_id in &kept_ids {
+        let entry = filesystem_entries::Entity::find_by_id(*entry_id)
+            .into_model::<FileSystemEntry>()
+            .one(&tx)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("replaced media entry {entry_id} not found"))?;
+        entries.push(entry);
+    }
+
+    tx.commit().await?;
+
+    if !replaced_paths.is_empty() {
+        tracing::info!(
+            item_id,
+            kept = entries.len(),
+            replaced = replaced_paths.len(),
+            "single-copy replace: removed superseded media copies"
+        );
+    }
+    // Post-commit housekeeping must not fail the replace: the new copy
+    // is already committed, and returning Err here would make the
+    // download walk treat a landed copy as a failed candidate and try
+    // a worse stream over it. Stale usenet meta / item state self-heal
+    // on the next cleanup/recompute.
+    if !usenet_hashes.is_empty() {
+        let hashes: Vec<String> = usenet_hashes.into_iter().collect();
+        if let Err(e) = delete_orphaned_usenet_metas(&hashes).await {
+            tracing::warn!(item_id, error = %e, "single-copy replace: orphan usenet cleanup failed after commit");
+        }
+    }
+    if let Err(e) = super::state::recompute(&[item_id]).await {
+        tracing::warn!(item_id, error = %e, "single-copy replace: state recompute failed after commit");
+    }
+
+    Ok(ReplaceMediaEntriesOutcome {
+        entries,
+        replaced_paths,
+    })
+}
+
 pub async fn list_vfs_dir_names(pattern: &str, depth: u32) -> Result<Vec<VfsName>> {
     // Raw Statement: split_part with interpolated depth.
     let sql = format!(
@@ -1277,4 +1651,165 @@ pub async fn update_library_profiles_batch(updates: &[(i64, serde_json::Value)])
     }
 
     Ok(total)
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::{
+        MediaEntryInput, displaced_usenet_hashes, path_stem, subtitle_repoint_path,
+        validate_replace_inputs,
+    };
+
+    fn input<'a>(item: i64, path: &'a str) -> MediaEntryInput<'a> {
+        MediaEntryInput {
+            media_item_id: item,
+            path,
+            file_size: 1,
+            original_filename: "file.mkv",
+            download_url: None,
+            stream_url: None,
+            plugin: "stremthru",
+            provider: None,
+            stream_id: None,
+            resolution: None,
+            ranking_profile_name: None,
+            library_profiles: None,
+            usenet_info_hash: None,
+            usenet_file_index: None,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_mixed_and_duplicate_sets() {
+        assert!(validate_replace_inputs(&[]).is_err());
+        assert!(
+            validate_replace_inputs(&[input(1, "/movies/A/A.mkv"), input(2, "/movies/B/B.mkv")])
+                .is_err()
+        );
+        assert!(
+            validate_replace_inputs(&[input(1, "/movies/A/A.mkv"), input(1, "/movies/A/A.mkv")])
+                .is_err()
+        );
+        assert!(validate_replace_inputs(&[input(1, "")]).is_err());
+        // A split episode's .pt1/.pt2 stack is one valid kept set.
+        assert_eq!(
+            validate_replace_inputs(&[
+                input(7, "/shows/S/Season 01/S - s01e01.pt1.mkv"),
+                input(7, "/shows/S/Season 01/S - s01e01.pt2.mkv"),
+            ])
+            .unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn path_stem_strips_only_the_extension() {
+        assert_eq!(
+            path_stem("/movies/Avengers (2026)/Avengers (2026) [ultra_hd].mkv"),
+            "/movies/Avengers (2026)/Avengers (2026) [ultra_hd]"
+        );
+        assert_eq!(
+            path_stem("/shows/S/Season 01/S - s01e01.pt1.mkv"),
+            "/shows/S/Season 01/S - s01e01.pt1"
+        );
+    }
+
+    #[test]
+    fn subtitle_repoint_follows_the_kept_copy() {
+        // Blank-profile manual pick replaces the [ultra_hd] auto copy:
+        // the sidecar must move to the blank stem or players lose it.
+        assert_eq!(
+            subtitle_repoint_path(
+                "/movies/A/A [ultra_hd].en.srt",
+                Some("en"),
+                "/movies/A/A.mkv"
+            )
+            .as_deref(),
+            Some("/movies/A/A.en.srt")
+        );
+        // And back the other way for a tagged replacement.
+        assert_eq!(
+            subtitle_repoint_path("/movies/A/A.en.srt", Some("en"), "/movies/A/A [ultra_hd].mkv")
+                .as_deref(),
+            Some("/movies/A/A [ultra_hd].en.srt")
+        );
+        // Already beside the kept copy: no move. A stem that merely
+        // shares a prefix ("A" vs "A [ultra_hd]") is not beside it.
+        assert_eq!(
+            subtitle_repoint_path("/movies/A/A.en.srt", Some("en"), "/movies/A/A.mkv"),
+            None
+        );
+        // Split episode: subtitles sit beside .pt1.
+        assert_eq!(
+            subtitle_repoint_path(
+                "/shows/S/Season 01/S - s01e01 [ultra_hd].en.srt",
+                Some("en"),
+                "/shows/S/Season 01/S - s01e01.pt1.mkv"
+            )
+            .as_deref(),
+            Some("/shows/S/Season 01/S - s01e01.pt1.en.srt")
+        );
+        // A .pt1 sidecar does not stay behind for a single-file copy.
+        assert_eq!(
+            subtitle_repoint_path(
+                "/shows/S/Season 01/S - s01e01.pt1.en.srt",
+                Some("en"),
+                "/shows/S/Season 01/S - s01e01.mkv"
+            )
+            .as_deref(),
+            Some("/shows/S/Season 01/S - s01e01.en.srt")
+        );
+        // NULL language, dotted title, plain sidecar: the title's dot
+        // is not a language tag (Carbon audit, phase13).
+        assert_eq!(
+            subtitle_repoint_path(
+                "/movies/Dr. No (1962)/Dr. No (1962).srt",
+                None,
+                "/movies/Dr. No (1962)/Dr. No (1962) [ultra_hd].mkv"
+            )
+            .as_deref(),
+            Some("/movies/Dr. No (1962)/Dr. No (1962) [ultra_hd].srt")
+        );
+        // NULL language, hyphenated tag is kept and recognised in place.
+        assert_eq!(
+            subtitle_repoint_path("/movies/A/A [hd].pt-BR.srt", None, "/movies/A/A.mkv")
+                .as_deref(),
+            Some("/movies/A/A.pt-BR.srt")
+        );
+        assert_eq!(
+            subtitle_repoint_path("/movies/A/A.pt-BR.srt", None, "/movies/A/A.mkv"),
+            None
+        );
+        // No language column: keep the extension chain.
+        assert_eq!(
+            subtitle_repoint_path("/movies/A/A [ultra_hd].en.srt", None, "/movies/A/A.mkv")
+                .as_deref(),
+            Some("/movies/A/A.en.srt")
+        );
+    }
+
+    #[test]
+    fn displaced_hashes_only_for_overwritten_paths() {
+        let existing = vec![
+            ("/movies/A/A.mkv".to_owned(), Some("old-hash".to_owned())),
+            ("/movies/A/A [ultra_hd].mkv".to_owned(), Some("deleted-hash".to_owned())),
+            ("/movies/A/A [hd].mkv".to_owned(), None),
+        ];
+        let mut kept = input(1, "/movies/A/A.mkv");
+        kept.usenet_info_hash = Some("new-hash");
+        // Same-path overwrite displaces old-hash; the deleted row's hash
+        // comes from DELETE ... RETURNING, not from here.
+        assert_eq!(
+            displaced_usenet_hashes(&existing, &[kept]),
+            vec!["old-hash".to_owned()]
+        );
+        let mut same = input(1, "/movies/A/A.mkv");
+        same.usenet_info_hash = Some("old-hash");
+        assert!(displaced_usenet_hashes(&existing, &[same]).is_empty());
+        // A non-usenet replacement displaces the usenet hash too.
+        assert_eq!(
+            displaced_usenet_hashes(&existing, &[input(1, "/movies/A/A.mkv")]),
+            vec!["old-hash".to_owned()]
+        );
+    }
 }

@@ -15,6 +15,7 @@ pub async fn persist_movie(
     resolution: Option<&str>,
     profile: Option<&str>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
+    origin: DownloadOrigin,
 ) -> bool {
     let id = item.id;
 
@@ -23,6 +24,7 @@ pub async fn persist_movie(
         info_hash,
         title = %item.title,
         files = dl.files.len(),
+        origin = ?origin,
         "persisting movie"
     );
 
@@ -113,7 +115,13 @@ pub async fn persist_movie(
     let library_profiles_json = library_profiles.into_json();
     drop(filesystem_settings);
 
-    if let Err(e) = repo::create_media_entry(repo::MediaEntryInput {
+    // Single-copy enforcement (phase13): a manual/background pick (or a
+    // single-profile automatic walk) replaces every existing copy of the
+    // movie in one transaction, whatever profile tag the old copy
+    // carried — a blank-profile manual pick no longer lands beside the
+    // [ultra_hd] auto copy as a second version. Legacy multi-profile
+    // coexistence keeps the plain upsert.
+    let input = repo::MediaEntryInput {
         media_item_id: id,
         path: &path,
         file_size: file.file_size as i64,
@@ -128,9 +136,13 @@ pub async fn persist_movie(
         library_profiles: Some(&library_profiles_json),
         usenet_info_hash: file.usenet_info_hash.as_deref(),
         usenet_file_index: file.usenet_file_index,
-    })
-    .await
-    {
+    };
+    let persist_result = if origin.replaces_existing() {
+        repo::replace_media_entries(&[input]).await.map(|_| ())
+    } else {
+        repo::create_media_entry(input).await.map(|_| ())
+    };
+    if let Err(e) = persist_result {
         if is_item_deleted_fk_error(&e) {
             tracing::debug!(id, "movie was deleted mid-persist, skipping");
             return false;
@@ -165,6 +177,7 @@ pub async fn persist_episode(
     profile: Option<&str>,
     bitrate: Option<riven_core::downloader::BitrateLimits>,
     settings: Option<&riven_rank::RankSettings>,
+    origin: DownloadOrigin,
 ) -> bool {
     let id = item.id;
 
@@ -327,11 +340,23 @@ pub async fn persist_episode(
     }
 
     let show_name = pretty_show_name(hierarchy, &item.title);
-    for (file, part) in select_episode_files(&matched) {
-        let path = episode_vfs_path(&show_name, season_number, episode_number, part, profile);
-        if let Err(e) = repo::create_media_entry(repo::MediaEntryInput {
+    // Build the complete kept set first (a split episode's .pt1/.pt2
+    // stack is one set): replace deletes every other copy of the
+    // episode, so persisting part-by-part would delete the part just
+    // written. Legacy coexistence upserts each part as before.
+    let selected = select_episode_files(&matched);
+    let paths: Vec<String> = selected
+        .iter()
+        .map(|(_, part)| {
+            episode_vfs_path(&show_name, season_number, episode_number, *part, profile)
+        })
+        .collect();
+    let inputs: Vec<repo::MediaEntryInput<'_>> = selected
+        .iter()
+        .zip(&paths)
+        .map(|((file, _), path)| repo::MediaEntryInput {
             media_item_id: id,
-            path: &path,
+            path,
             file_size: file.file_size as i64,
             original_filename: &file.filename,
             download_url: file.download_url.as_deref(),
@@ -345,25 +370,39 @@ pub async fn persist_episode(
             usenet_info_hash: file.usenet_info_hash.as_deref(),
             usenet_file_index: file.usenet_file_index,
         })
-        .await
-        {
-            if is_item_deleted_fk_error(&e) {
-                tracing::debug!(id, "episode was deleted mid-persist, skipping");
-                return false;
+        .collect();
+    if inputs.is_empty() {
+        return false;
+    }
+    let persist_result = if origin.replaces_existing() {
+        repo::replace_media_entries(&inputs).await.map(|_| ())
+    } else {
+        let mut result = Ok(());
+        for input in inputs {
+            if let Err(e) = repo::create_media_entry(input).await {
+                result = Err(e);
+                break;
             }
-            tracing::error!(error = %e, "failed to create media entry");
-            queue
-                .notify(RivenEvent::MediaItemDownloadError {
-                    id,
-                    title: item.title.clone(),
-                    item_type: item.item_type,
-                    error: e.to_string(),
-                    tmdb_id: item.tmdb_id.clone(),
-                    tvdb_id: crate::context::notification_tvdb_id(item, Some(hierarchy)),
-                })
-                .await;
+        }
+        result
+    };
+    if let Err(e) = persist_result {
+        if is_item_deleted_fk_error(&e) {
+            tracing::debug!(id, "episode was deleted mid-persist, skipping");
             return false;
         }
+        tracing::error!(error = %e, "failed to create media entry");
+        queue
+            .notify(RivenEvent::MediaItemDownloadError {
+                id,
+                title: item.title.clone(),
+                item_type: item.item_type,
+                error: e.to_string(),
+                tmdb_id: item.tmdb_id.clone(),
+                tvdb_id: crate::context::notification_tvdb_id(item, Some(hierarchy)),
+            })
+            .await;
+        return false;
     }
 
     true

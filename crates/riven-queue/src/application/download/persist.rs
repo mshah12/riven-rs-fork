@@ -29,6 +29,40 @@ mod packs;
 mod single;
 
 pub use packs::{persist_season, persist_show};
+
+/// Where a download attempt came from — the single-copy origin flag
+/// (phase13).
+///
+/// - `Preferred`: a manually chosen stream, including background
+///   automation (upgrade/link-rot/migration) picking a specific stream.
+///   Always replaces the item's existing copies across profiles, and a
+///   pack re-persists episodes that already hold the profile (skipping
+///   them would persist nothing and blacklist the chosen pack).
+/// - `AutoSingleProfile`: automatic walk with exactly one ranking
+///   profile active. Replaces existing copies (there is only ever one
+///   intended copy), but a pack still skips episodes already satisfying
+///   the profile — re-replacing them with every pack candidate would
+///   churn and potentially downgrade good copies.
+/// - `AutoMultiProfile`: automatic walk with several profiles; each
+///   profile legitimately keeps its own copy, legacy coexistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadOrigin {
+    Preferred,
+    AutoSingleProfile,
+    AutoMultiProfile,
+}
+
+impl DownloadOrigin {
+    /// Persist via transactional replace instead of per-profile upsert.
+    pub fn replaces_existing(self) -> bool {
+        !matches!(self, DownloadOrigin::AutoMultiProfile)
+    }
+
+    /// A pack re-persists episodes already holding the profile.
+    pub fn replaces_satisfied(self) -> bool {
+        matches!(self, DownloadOrigin::Preferred)
+    }
+}
 pub use single::{persist_episode, persist_movie};
 
 /// A file is persistable only when the VFS can eventually fetch bytes from it.

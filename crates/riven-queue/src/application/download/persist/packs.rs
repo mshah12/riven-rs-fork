@@ -16,6 +16,7 @@ pub async fn persist_season(
     raw_title: &str,
     profile: Option<&str>,
     settings: Option<&riven_rank::RankSettings>,
+    origin: DownloadOrigin,
 ) -> SeasonPersistOutcome {
     let id = item.id;
 
@@ -206,11 +207,20 @@ pub async fn persist_season(
     // would get stuck forever re-persisting the same already-done episode
     // that keeps winning the rank tie-break, never reaching the streams for
     // episodes that are actually still missing.
-    let already_satisfied: HashSet<i64> = match profile {
-        Some(name) => repo::get_episode_ids_with_profile_for_season(id, name)
-            .await
-            .unwrap_or_default(),
-        None => HashSet::new(),
+    // A preferred pick (manual/background) must re-persist episodes
+    // that already hold this profile — the point is to swap their
+    // copy. Treating them as satisfied would persist nothing, read as
+    // no progress, and blacklist the chosen pack. The automatic walk
+    // keeps skipping satisfied episodes (see DownloadOrigin).
+    let already_satisfied: HashSet<i64> = if origin.replaces_satisfied() {
+        HashSet::new()
+    } else {
+        match profile {
+            Some(name) => repo::get_episode_ids_with_profile_for_season(id, name)
+                .await
+                .unwrap_or_default(),
+            None => HashSet::new(),
+        }
     };
 
     let completed_episode_ids = persist_matched_episodes(
@@ -222,6 +232,7 @@ pub async fn persist_season(
         stream_id,
         profile,
         &library_profiles_json,
+        origin,
     )
     .await;
 
@@ -254,6 +265,12 @@ pub async fn persist_season(
         .is_some_and(|i| i.state == MediaItemState::Completed);
 
     if !season_complete {
+        // Episodes did land (or were replaced): bump the library
+        // revision so VFS/symlink reconciliation picks the new paths
+        // up now instead of waiting for a later complete pack.
+        if !completed_episode_ids.is_empty() {
+            queue.library_revision.fetch_add(1, Ordering::SeqCst);
+        }
         queue
             .notify(RivenEvent::MediaItemDownloadPartialSuccess { id })
             .await;
@@ -307,6 +324,7 @@ pub async fn persist_show(
     stream_id: Option<i64>,
     profile: Option<&str>,
     settings: Option<&riven_rank::RankSettings>,
+    origin: DownloadOrigin,
 ) -> SeasonPersistOutcome {
     let id = item.id;
 
@@ -336,11 +354,17 @@ pub async fn persist_show(
 
     // See the equivalent lookup in `persist_season` for why episodes already
     // holding this profile must be excluded rather than just re-persisted.
-    let already_satisfied: HashSet<i64> = match profile {
-        Some(name) => repo::get_episode_ids_with_profile_for_show(id, name)
-            .await
-            .unwrap_or_default(),
-        None => HashSet::new(),
+    // See persist_season: a replacing pick re-persists satisfied
+    // episodes instead of blacklisting the pack for no progress.
+    let already_satisfied: HashSet<i64> = if origin.replaces_satisfied() {
+        HashSet::new()
+    } else {
+        match profile {
+            Some(name) => repo::get_episode_ids_with_profile_for_show(id, name)
+                .await
+                .unwrap_or_default(),
+            None => HashSet::new(),
+        }
     };
 
     let mut completed_episode_ids: Vec<i64> = Vec::new();
@@ -399,6 +423,7 @@ pub async fn persist_show(
                 stream_id,
                 profile,
                 &library_profiles_json,
+                origin,
             )
             .await,
         );
@@ -440,6 +465,9 @@ pub async fn persist_show(
         .is_some_and(|i| i.state == MediaItemState::Completed);
 
     if !show_complete {
+        if !completed_episode_ids.is_empty() {
+            queue.library_revision.fetch_add(1, Ordering::SeqCst);
+        }
         queue
             .notify(RivenEvent::MediaItemDownloadPartialSuccess { id })
             .await;
@@ -493,8 +521,13 @@ async fn notify_download_error(
 }
 
 /// Create filesystem entries for each matched episode of one season, skipping
-/// episodes that already hold this profile. Returns one episode id per created
-/// entry.
+/// episodes that already hold this profile. Returns one episode id per
+/// episode persisted (a split episode's `.pt1`/`.pt2` stack counts once).
+///
+/// When the origin replaces existing copies, each episode's complete kept set replaces
+/// every other copy of that episode in one transaction (single-copy
+/// enforcement); otherwise each part upserts alongside other profiles'
+/// copies as before.
 async fn persist_matched_episodes(
     episode_matches: &[(&MediaItem, Vec<(&DownloadFile, riven_rank::ParsedData)>)],
     already_satisfied: &HashSet<i64>,
@@ -504,6 +537,7 @@ async fn persist_matched_episodes(
     stream_id: Option<i64>,
     profile: Option<&str>,
     library_profiles_json: &serde_json::Value,
+    origin: DownloadOrigin,
 ) -> Vec<i64> {
     let mut completed_episode_ids = Vec::new();
     for (ep, matched) in episode_matches {
@@ -511,11 +545,22 @@ async fn persist_matched_episodes(
             continue;
         }
         let episode_number = ep.episode_number.unwrap_or(1);
-        for (file, part) in select_episode_files(matched) {
-            let path = episode_vfs_path(show_name, season_number, episode_number, part, profile);
-            match repo::create_media_entry(repo::MediaEntryInput {
+        let selected = select_episode_files(matched);
+        if selected.is_empty() {
+            continue;
+        }
+        let paths: Vec<String> = selected
+            .iter()
+            .map(|(_, part)| {
+                episode_vfs_path(show_name, season_number, episode_number, *part, profile)
+            })
+            .collect();
+        let inputs: Vec<repo::MediaEntryInput<'_>> = selected
+            .iter()
+            .zip(&paths)
+            .map(|((file, _), path)| repo::MediaEntryInput {
                 media_item_id: ep.id,
-                path: &path,
+                path,
                 file_size: file.file_size as i64,
                 original_filename: &file.filename,
                 download_url: file.download_url.as_deref(),
@@ -529,15 +574,26 @@ async fn persist_matched_episodes(
                 usenet_info_hash: file.usenet_info_hash.as_deref(),
                 usenet_file_index: file.usenet_file_index,
             })
-            .await
-            {
-                Ok(_) => completed_episode_ids.push(ep.id),
-                Err(e) if is_item_deleted_fk_error(&e) => {
-                    tracing::debug!(ep_id = ep.id, "episode was deleted mid-persist, skipping");
+            .collect();
+        let persist_result = if origin.replaces_existing() {
+            repo::replace_media_entries(&inputs).await.map(|_| ())
+        } else {
+            let mut result = Ok(());
+            for input in inputs {
+                if let Err(e) = repo::create_media_entry(input).await {
+                    result = Err(e);
+                    break;
                 }
-                Err(e) => {
-                    tracing::error!(error = %e, ep_id = ep.id, "failed to create media entry for episode");
-                }
+            }
+            result
+        };
+        match persist_result {
+            Ok(()) => completed_episode_ids.push(ep.id),
+            Err(e) if is_item_deleted_fk_error(&e) => {
+                tracing::debug!(ep_id = ep.id, "episode was deleted mid-persist, skipping");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, ep_id = ep.id, "failed to create media entry for episode");
             }
         }
     }

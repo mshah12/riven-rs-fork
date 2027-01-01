@@ -512,7 +512,7 @@
                                     <Label>Profile</Label>
                                     <Input
                                         bind:value={profileName}
-                                        placeholder="e.g. hd, ultra_hd (leave blank to use the default file)" />
+                                        placeholder="e.g. hd, ultra_hd — tag only, replaces the existing copy" />
                                 </div>
                             </div>
                         {/if}

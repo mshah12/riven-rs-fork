@@ -74,9 +74,10 @@ impl StreamsMutations {
         rank: Option<i64>,
         #[graphql(
             desc = "Which ranking profile (e.g. \"hd\", \"ultra_hd\") this manually \
-            chosen stream should be attributed to. When set, the resulting file gets a \
-            profile-tagged path so it coexists alongside other profiles' files instead of \
-            overwriting whichever file already occupies the item's default path."
+            chosen stream should be attributed to. The profile is only a tag on the \
+            kept copy (and its path): a chosen stream always replaces the item's \
+            existing copy, whatever profile that copy carried — it never lands \
+            beside it as a second version."
         )]
         profile_name: Option<String>,
         #[graphql(

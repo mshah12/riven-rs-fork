@@ -490,7 +490,7 @@ fn select_transplant(
 /// [`LibraryProfileMembership::into_json`]. Returns `None` only when every
 /// member's `library_profiles` column is SQL `NULL`; malformed non-array JSON
 /// values or non-string array elements are ignored without error.
-fn merge_library_profiles<'a>(
+pub(crate) fn merge_library_profiles<'a>(
     profiles: impl IntoIterator<Item = Option<&'a serde_json::Value>>,
 ) -> Option<serde_json::Value> {
     let mut any_non_null = false;
