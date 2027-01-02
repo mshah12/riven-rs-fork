@@ -1,5 +1,5 @@
 # ── Base layer with toolchain + cargo-chef ────────────────────────────────────
-FROM rust:1.99-alpine AS chef
+FROM rust:1.100-alpine AS chef
 # openssl-dev/-libs-static are for webauthn-rs, which better-auth's passkey
 # plugin pulls in via webauthn-attestation-ca and which links OpenSSL rather
 # than rustls. Static libs because this is a musl target.
